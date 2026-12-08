@@ -1,6 +1,13 @@
 /**
- * Two-Layer Whitelisted Tool Registry for v2.3.0 Bidirectional Skill Bridge.
+ * Two-Layer Whitelisted Tool Registry for v2.4.0 Bidirectional Skill & Controlled Write Bridge.
  * Zero runtime dependencies. Opt-in (`--tools none` by default).
+ *
+ * Modes:
+ * - `none`     : zero tools enabled (default fast path)
+ * - `readonly` : read-only workspace tools (`fs_list`, `fs_read`, `fs_grep`) + allowed skills + read-only bridge presets
+ * - `write`    : `readonly` tools + controlled local write tools (`fs_write`, `fs_patch`, ALWAYS gated by WAITING_HUMAN)
+ * - `all`      : all enabled tools including `fs_write`, `fs_patch`, and user `tool-bridge.json` write/exec entries
+ * - `<csv>`    : explicit comma-separated tool allowlist
  */
 
 import os from "node:os";
@@ -8,10 +15,18 @@ import { ToolSandboxError, assertValidWorkspaceRoot } from "./sandbox.mjs";
 import { validateToolArgs } from "./schema.mjs";
 import { prepareToolResultPayload } from "./redactor.mjs";
 import { createBuiltinFsTools } from "./builtin-fs.mjs";
+import { createBuiltinWriteTools } from "./builtin-write.mjs";
 import { createSkillTools } from "./skills.mjs";
 import { createBridgeTools } from "./bridge.mjs";
 
-const FS_TOOL_NAMES = new Set(["fs_list", "fs_read", "fs_grep"]);
+const WORKSPACE_TOOL_NAMES = new Set([
+  "fs_list",
+  "fs_read",
+  "fs_grep",
+  "fs_write",
+  "fs_patch",
+  "skill_markitdown",
+]);
 
 function parseToolsMode(rawMode) {
   if (rawMode === undefined || rawMode === null || rawMode === false) {
@@ -22,7 +37,7 @@ function parseToolsMode(rawMode) {
     return { mode: "none", allowNames: null };
   }
   const lower = str.toLowerCase();
-  if (lower === "readonly" || lower === "all") {
+  if (lower === "readonly" || lower === "write" || lower === "all") {
     return { mode: lower, allowNames: null };
   }
   const names = str
@@ -76,23 +91,27 @@ export function createToolRegistry({
     };
   }
 
-  const wantsWorkspaceFs =
+  const wantsWorkspaceTools =
     parsed.mode === "readonly" ||
+    parsed.mode === "write" ||
     parsed.mode === "all" ||
     (parsed.allowNames &&
-      (Array.from(parsed.allowNames).some((n) => FS_TOOL_NAMES.has(n) || n === "skill_markitdown")));
+      Array.from(parsed.allowNames).some((n) => WORKSPACE_TOOL_NAMES.has(n)));
 
   let wsRoot = null;
   if (workspace) {
     wsRoot = assertValidWorkspaceRoot(workspace);
-  } else if (wantsWorkspaceFs && parsed.mode === "csv") {
+  } else if (parsed.mode === "write") {
     throw new ToolSandboxError(
       "MISSING_WORKSPACE",
-      "Workspace tools (fs_list, fs_read, fs_grep, skill_markitdown) require --workspace <dir>."
+      "--tools write requires an explicit --workspace <dir>."
+    );
+  } else if (wantsWorkspaceTools && parsed.mode === "csv") {
+    throw new ToolSandboxError(
+      "MISSING_WORKSPACE",
+      "Workspace tools (fs_list, fs_read, fs_grep, fs_write, fs_patch, skill_markitdown) require --workspace <dir>."
     );
   } else if (!workspace && (parsed.mode === "readonly" || parsed.mode === "all")) {
-    // Allow non-workspace tools (e.g., allowSkills or aihot) only if explicitly configured;
-    // otherwise require --workspace so users never get an empty silent tool manifest.
     const hasAllowSkills = Array.isArray(allowSkills) && allowSkills.length > 0;
     if (!hasAllowSkills && !toolConfigPath) {
       throw new ToolSandboxError(
@@ -102,8 +121,16 @@ export function createToolRegistry({
     }
   }
 
+  const includeWriteTools =
+    wsRoot &&
+    (parsed.mode === "write" ||
+      parsed.mode === "all" ||
+      (parsed.mode === "csv" &&
+        (parsed.allowNames.has("fs_write") || parsed.allowNames.has("fs_patch"))));
+
   const candidates = [
     ...(wsRoot ? createBuiltinFsTools({ wsRoot }) : []),
+    ...(includeWriteTools ? createBuiltinWriteTools({ wsRoot }) : []),
     ...createSkillTools({ allowSkills, skillDirs, homeDir }),
     ...createBridgeTools({ wsRoot, toolConfigPath, homeDir, env, probeOverrides }),
   ];
@@ -113,6 +140,7 @@ export function createToolRegistry({
 
   for (const tool of candidates) {
     if (parsed.mode === "readonly" && tool.risk !== "read") continue;
+    if (parsed.mode === "write" && tool.risk === "exec") continue;
     if (parsed.mode === "csv" && !parsed.allowNames.has(tool.name)) continue;
     if (!toolMap.has(tool.name)) {
       toolMap.set(tool.name, tool);
@@ -191,6 +219,17 @@ export function createToolRegistry({
         originalBytes: prepared.originalBytes,
         redactionsCount,
         kinds,
+        ...(rawRes && typeof rawRes === "object" && rawRes.path
+          ? {
+              write_record: {
+                path: rawRes.path,
+                bytes_written: rawRes.bytes_written,
+                sha256: rawRes.sha256,
+                is_new_file: Boolean(rawRes.is_new_file),
+                diff_summary: rawRes.diff_summary || null,
+              },
+            }
+          : {}),
       };
     } catch (err) {
       const preparedErr = prepareToolResultPayload(err?.message || String(err), {

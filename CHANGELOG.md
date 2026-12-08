@@ -2,6 +2,20 @@
 
 All notable changes to `web-ai-subagent` are documented in this file.
 
+## [2.4.0] - 2026-12-09
+
+### Added
+- **Pure-Backend Controlled Local Write (`--tools write`) with Unified Diff Approval & Git Audit**:
+  - `src/tools/builtin-write.mjs`: Deterministic `buildUnifiedDiff`, strict `resolveWritableWorkspacePath` (blocks symlink traversal and credential targets even with human approval), pre-park `buildWriteApprovalPreview` (validating `fs_patch` targets before parking, computing Unified Diff, `affectedFiles`, `+N / -M` stats, and `baseFileHashes` with `"__NEW_FILE__"` sentinel), and atomic `fs_write` / `fs_patch` (`risk: "write"`, `0o644` + `tmp` rename).
+  - Never exposed in `--tools none` or `--tools readonly`, and **never** auto-executed even under `--safety turbo`.
+  - `src/tools/git-audit.mjs`: `captureWorkspaceBaseline` and `computeWorkspaceChanges` (`git_available`, `head_before`, `created`, `modified`, `diff_stat`, `write_count`) persisted as `workspace_changes` + `WORKSPACE_DIFF_CAPTURED` event.
+  - TOCTOU `"__NEW_FILE__"` sentinel verification in `src/tools/approvals.mjs` (rejects with `TOCTOU_HASH_MISMATCH` if a target file appeared while parked).
+- **Gemini Plus (`--provider gemini-plus`, `--gemini-tool`, `--gemini-app`)**:
+  - Transparently normalizes `--provider gemini-plus` to `provider: "gemini"` + `geminiPlus: true` (preserving single-flight lock & session unity).
+  - Supports `--gemini-tool <canvas|image|video|music>` (`GEMINI_TOOL_VERIFIED`, high-res generated image completion & auto-download into `jobs/<id>/downloads/`) and `--gemini-app <csv>` (`skill,drive,docs,sheets,gmail,calendar,keep,tasks,photos,notebook,workspace` via `@` mention picker, `GEMINI_APP_VERIFIED`).
+- **`:3858` UI & MCP App Upgrades**:
+  - Syntax-tinted pure-DOM Unified Diff viewer inside the `WAITING_HUMAN` Approval Card, `受控读写 (write)` tool selector, Gemini Plus tool & `@关联应用` composer chips, Workspace Changes (Git Audit) card, and MCP `gemini_tool` / `gemini_apps` / `workspace_changes`.
+
 ## [2.3.0] - 2026-12-09
 
 ### Added

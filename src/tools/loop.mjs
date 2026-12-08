@@ -642,12 +642,117 @@ export async function evaluateHopOutput({
   // HARD INVARIANT: ANY `tool.risk !== "read"` (or explicit requiresApproval) MUST park in WAITING_HUMAN.
   // NEVER bypassed in `turbo` mode!
   if (toolSpec.risk !== "read" || toolSpec.requiresApproval === true) {
+    const effectiveWsRoot = wsRoot || registry.wsRoot || null;
+    let writePreview = null;
+
+    if (
+      toolSpec.risk === "write" &&
+      (toolSpec.name === "fs_write" || toolSpec.name === "fs_patch" || typeof toolSpec.buildPreview === "function")
+    ) {
+      let previewError = null;
+      try {
+        if (typeof toolSpec.buildPreview === "function") {
+          writePreview = await toolSpec.buildPreview(canonicalArgs, effectiveWsRoot);
+        } else {
+          const writeMod = await import("./builtin-write.mjs");
+          if (typeof writeMod.buildWriteApprovalPreview === "function") {
+            writePreview = writeMod.buildWriteApprovalPreview(toolSpec.name, canonicalArgs, effectiveWsRoot);
+          }
+        }
+        if (writePreview && writePreview.ok === false) {
+          previewError = {
+            code: writePreview.code || "WRITE_PREVIEW_INVALID",
+            message: writePreview.message || writePreview.error || `Write preview validation failed for "${toolSpec.name}".`,
+          };
+        }
+      } catch (err) {
+        previewError = {
+          code: err?.code || "WRITE_PREVIEW_INVALID",
+          message: err?.message || String(err),
+        };
+      }
+
+      // If preview validation fails (e.g. fs_patch target missing or credential path denied),
+      // return an immediate non-mutating error hop instead of bothering the human!
+      if (previewError) {
+        const nextHopCount = loopState.hopCount + 1;
+        const quota = getRemainingProviderQuota(stateDir, provider, safetyMode, { nowMs });
+        if (quota.remaining_min <= 0) {
+          return {
+            action: "quota_exhausted",
+            code: SAFETY_ERROR_CODES.QUOTA_EXCEEDED,
+            message: `Provider "${provider}" quota exhausted during tool loop.`,
+            loopState,
+          };
+        }
+        const isFinalHop = nextHopCount >= loopState.maxToolHops || quota.remaining_min <= 1;
+        const nextNonce = isFinalHop ? null : generateHopNonce();
+        const errContent = `${previewError.code}: ${previewError.message}`;
+        const envelope = formatToolResultEnvelope({
+          callId: call.call_id,
+          tool: toolSpec.name,
+          status: "error",
+          content: errContent,
+          nextHopNonce: nextNonce,
+          activeNonce: prevNonce,
+          isFinalHop,
+        });
+        const hopRecord = {
+          hop: nextHopCount,
+          call_id: call.call_id,
+          tool: toolSpec.name,
+          risk: toolSpec.risk,
+          args_hash: argsHash,
+          status: "error",
+          code: previewError.code,
+          ts: new Date(nowMs).toISOString(),
+        };
+        loopState.hopCount = nextHopCount;
+        loopState.activeNonce = nextNonce;
+        loopState.finalHopOnly = isFinalHop;
+        loopState.toolHops.push(hopRecord);
+
+        emit("TOOL_CALL", {
+          hop: nextHopCount,
+          call_id: call.call_id,
+          tool: toolSpec.name,
+          risk: toolSpec.risk,
+          args_hash: argsHash,
+          preview_valid: false,
+          code: previewError.code,
+        });
+        emit("TOOL_RESULT", {
+          hop: nextHopCount,
+          call_id: call.call_id,
+          tool: toolSpec.name,
+          status: "error",
+          code: previewError.code,
+          is_final_hop: isFinalHop,
+        });
+
+        return {
+          action: "continue_hop",
+          prompt: envelope.prompt,
+          envelope,
+          hopRecord,
+          nextNonce,
+          isFinalHop,
+          previewRejected: true,
+          loopState,
+        };
+      }
+    }
+
     const pendingApproval = buildPendingApprovalRecord({
       call: { ...call, args: canonicalArgs },
       toolSpec,
-      wsRoot: wsRoot || registry.wsRoot || null,
+      wsRoot: effectiveWsRoot,
       nowMs,
       hopIndex: loopState.hopCount + 1,
+      preview: writePreview?.preview ?? null,
+      baseFileHashes: writePreview?.baseFileHashes ?? writePreview?.base_file_hashes ?? null,
+      affectedFiles: writePreview?.affectedFiles ?? writePreview?.affected_files ?? null,
+      diffStats: writePreview?.stats ?? writePreview?.diffStats ?? writePreview?.diff_stats ?? null,
     });
 
     emit("TOOL_CALL", {
@@ -656,6 +761,8 @@ export async function evaluateHopOutput({
       tool: toolSpec.name,
       risk: toolSpec.risk,
       args_hash: argsHash,
+      affected_files: pendingApproval.affected_files,
+      diff_stats: pendingApproval.diff_stats,
       requires_approval: true,
     });
 

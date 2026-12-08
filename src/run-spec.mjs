@@ -52,6 +52,8 @@ export const PRECONDITION_ERROR_CODES = new Set([
   "MISSING_WORKSPACE",
   "FORBIDDEN_WORKSPACE_ROOT",
   "INVALID_MAX_TOOL_HOPS",
+  "INVALID_GEMINI_TOOL",
+  "INVALID_GEMINI_APP",
   "APPROVAL_NOT_FOUND",
   "APPROVAL_CONFLICT",
   "INVALID_APPROVAL_DECISION",
@@ -113,7 +115,25 @@ export const EVENT_TYPES = Object.freeze({
   TOOL_APPROVAL_REQUIRED: "TOOL_APPROVAL_REQUIRED",
   TOOL_APPROVAL_RESOLVED: "TOOL_APPROVAL_RESOLVED",
   TOOL_LOOP_COMPLETED: "TOOL_LOOP_COMPLETED",
+  GEMINI_TOOL_VERIFIED: "GEMINI_TOOL_VERIFIED",
+  GEMINI_APP_VERIFIED: "GEMINI_APP_VERIFIED",
+  WORKSPACE_DIFF_CAPTURED: "WORKSPACE_DIFF_CAPTURED",
 });
+
+export const VALID_GEMINI_TOOLS = new Set(["canvas", "image", "video", "music"]);
+export const VALID_GEMINI_APPS = new Set([
+  "skill",
+  "drive",
+  "docs",
+  "sheets",
+  "gmail",
+  "calendar",
+  "keep",
+  "tasks",
+  "photos",
+  "notebook",
+  "workspace",
+]);
 
 export const DEFAULT_MAX_TOOL_HOPS = 4;
 export const MAX_TOOL_HOPS_CEILING = 10;
@@ -259,7 +279,7 @@ export function normalizeToolsMode(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return "none";
   const lower = trimmed.toLowerCase();
-  if (lower === "none" || lower === "readonly" || lower === "all") {
+  if (lower === "none" || lower === "readonly" || lower === "write" || lower === "all") {
     return lower;
   }
   const parts = trimmed.split(",").map((s) => s.trim()).filter(Boolean);
@@ -289,6 +309,7 @@ export function normalizeToolsMode(raw) {
 
 export function toolsModeRequiresWorkspace(toolsMode, { allowSkills = [], toolConfig = null } = {}) {
   if (!toolsMode || toolsMode === "none") return false;
+  if (toolsMode === "write") return true;
   if (toolsMode === "readonly" || toolsMode === "all") {
     const hasNonWorkspaceSource = (Array.isArray(allowSkills) && allowSkills.length > 0) || Boolean(toolConfig);
     return !hasNonWorkspaceSource;
@@ -298,6 +319,57 @@ export function toolsModeRequiresWorkspace(toolsMode, { allowSkills = [], toolCo
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   return parts.some((name) => !WORKSPACE_FREE_TOOLS.has(name));
+}
+
+export function normalizeGeminiTool(raw, provider = "gemini") {
+  if (raw === undefined || raw === null || raw === false || raw === "") return null;
+  const val = String(raw).trim().toLowerCase();
+  if (!val || val === "none" || val === "standard" || val === "off") return null;
+  if (provider !== "gemini") {
+    throw new PreconditionError(
+      "ERR_UNSUPPORTED_CAPABILITY",
+      `--gemini-tool "${raw}" is only supported for provider "gemini" / "gemini-plus" (received "${provider}").`
+    );
+  }
+  if (!VALID_GEMINI_TOOLS.has(val)) {
+    throw new PreconditionError(
+      "INVALID_GEMINI_TOOL",
+      `Invalid --gemini-tool "${raw}". Expected one of: canvas, image, video, music.`
+    );
+  }
+  return val;
+}
+
+export function normalizeGeminiApps(raw, provider = "gemini") {
+  if (raw === undefined || raw === null || raw === false || raw === "") return [];
+  const items = Array.isArray(raw)
+    ? raw.flatMap((v) => (typeof v === "string" ? v.split(",") : []))
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const cleaned = String(item || "").trim().replace(/^@+/, "").toLowerCase();
+    if (!cleaned) continue;
+    if (provider !== "gemini") {
+      throw new PreconditionError(
+        "ERR_UNSUPPORTED_CAPABILITY",
+        `--gemini-app "${item}" is only supported for provider "gemini" / "gemini-plus" (received "${provider}").`
+      );
+    }
+    if (!VALID_GEMINI_APPS.has(cleaned)) {
+      throw new PreconditionError(
+        "INVALID_GEMINI_APP",
+        `Invalid --gemini-app "${item}". Expected one of: ${Array.from(VALID_GEMINI_APPS).join(", ")}.`
+      );
+    }
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
 }
 
 function realpathSafe(p) {
@@ -414,11 +486,13 @@ function validateCdpUrl(rawCdpUrl) {
 }
 
 export function normalizeRunSpec(raw = {}, opts = {}) {
-  const provider = String(raw.provider || "").trim().toLowerCase();
+  const rawProvider = String(raw.provider || "").trim().toLowerCase();
+  const isGeminiPlusAlias = rawProvider === "gemini-plus" || rawProvider === "gemini_plus";
+  const provider = isGeminiPlusAlias ? "gemini" : rawProvider;
   if (!provider || !VALID_PROVIDERS.has(provider)) {
     throw new PreconditionError(
       "INVALID_PROVIDER",
-      `Invalid or missing provider "${raw.provider || ""}". Expected "gemini", "chatgpt", or "deepseek".`
+      `Invalid or missing provider "${raw.provider || ""}". Expected "gemini", "gemini-plus", "chatgpt", or "deepseek".`
     );
   }
 
@@ -583,6 +657,19 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
     raw.maxToolHops ?? raw["max-tool-hops"] ?? raw.max_tool_hops
   );
 
+  // v2.4.0 Gemini Plus options (--provider gemini-plus, --gemini-tool, --gemini-app)
+  const geminiTool = normalizeGeminiTool(
+    raw.geminiTool ?? raw["gemini-tool"] ?? raw.gemini_tool ?? null,
+    provider
+  );
+  const geminiApps = normalizeGeminiApps(
+    raw.geminiApps ?? raw["gemini-app"] ?? raw["gemini-apps"] ?? raw.gemini_app ?? raw.gemini_apps ?? null,
+    provider
+  );
+  const geminiPlus =
+    provider === "gemini" &&
+    Boolean(isGeminiPlusAlias || raw.geminiPlus || raw.gemini_plus || geminiTool || geminiApps.length > 0);
+
   const profile = RUN_PROFILES[mode] || RUN_PROFILES.standard;
   const timeoutSec = Number(raw.timeoutSec ?? raw["timeout-sec"] ?? raw.timeout_sec) > 0
     ? Number(raw.timeoutSec ?? raw["timeout-sec"] ?? raw.timeout_sec)
@@ -614,6 +701,9 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
     allowSkills,
     maxToolHops,
     toolConfig,
+    geminiPlus,
+    geminiTool,
+    geminiApps,
     files: validatedFiles,
     filePaths: validatedFiles.map((f) => f.path),
     timeoutSec,

@@ -3,7 +3,7 @@ name: web-ai-subagent
 description: Zero-dependency local CLI, SSE Web Workbench (:3858), and MCP stdio server turning logged-in Gemini, ChatGPT, and DeepSeek web subscriptions into zero-API-cost local AI subagents (Ego Lite default + Node 22 Chrome/Edge CDP) with opt-in bidirectional whitelisted local tool/skill calling (secret firewall + WAITING_HUMAN approval gate), multi-turn session resume/auto-routing, sandboxed artifact auto-downloads, Safe/Turbo guardrails, DevSpace telemetry with API USD savings, and ChatAgent Adapter Protocol v1.
 license: MIT
 metadata:
-  version: "2.3.0"
+  version: "2.4.0"
   repository: "https://github.com/Harzva/web-ai-subagent"
   aliases:
     - web-ai-research
@@ -15,8 +15,8 @@ Zero-dependency Node.js 22+ ESM CLI (`web-ai-subagent`, backwards-compatible ali
 
 ## When to Use
 
-- Running **Gemini** (`standard`, `--search`, `--task`, `--thinking low|medium|high`, `--local-bridge auto|require|off`, `--deep-research`), **ChatGPT** (`standard`, `--search`, `--deep-research`), **DeepSeek** (`standard`, `--search`, `--thinking on|off`), or 2-way / 3-way concurrent **`compare --all`**.
-- Letting a web AI safely inspect a bounded local workspace or opted-in skills in a multi-hop loop (`--tools readonly|all|<csv> --workspace <dir> --allow-skill <csv> --max-tool-hops <1..10>`), or approving/denying/aborting paused `WAITING_HUMAN` tool calls (`approve <jobId> <callId> --yes|--no|--abort`).
+- Running **Gemini** (`standard`, `--search`, `--task`, `--thinking low|medium|high`, `--local-bridge auto|require|off`, `--deep-research`), **Gemini Plus** (`--provider gemini-plus`, `--gemini-tool canvas|image|video|music`, `--gemini-app drive,docs,notebook,skill`), **ChatGPT** (`standard`, `--search`, `--deep-research`), **DeepSeek** (`standard`, `--search`, `--thinking on|off`), or 2-way / 3-way concurrent **`compare --all`**.
+- Letting a web AI safely inspect or propose audited edits to a bounded local workspace (`--tools readonly|write|all|<csv> --workspace <dir> --allow-skill <csv> --max-tool-hops <1..10>`), reviewing Unified Diffs and approving/denying/aborting paused `WAITING_HUMAN` tool calls (`approve <jobId> <callId> --yes|--no|--abort`).
 - Resuming multi-turn web AI conversations (`--session <ref>`, `--continue-last`, `--topic <key>`, `--route auto`) or inspecting/deleting local sessions (`sessions list|show|delete`).
 - Automatically downloading generated files & images (`downloaded_files`) to local `<stateDir>/jobs/<jobId>/downloads/` with SHA-256 and exact local paths for immediate agent handoff.
 - Attaching one or more local files silently (`--file <path>` repeatable, zero OS file dialogs) to Gemini, ChatGPT, or DeepSeek.
@@ -56,21 +56,32 @@ web-ai-subagent --version
 web-ai-subagent doctor --json
 web-ai-subagent doctor --clean --json
 
-# Bidirectional Local Tool & Skill Bridge (opt-in read-only workspace inspection)
-web-ai-subagent tools list --tools readonly --workspace ./my-repo --json
+# Bidirectional Local Tool & Skill Bridge (read-only or controlled write with Unified Diff approval & Git audit)
+web-ai-subagent tools list --tools write --workspace ./my-repo --json
 web-ai-subagent run \
   --provider deepseek \
-  --tools readonly \
+  --tools write \
   --workspace ./my-repo \
   --allow-skill my-skill \
   --max-tool-hops 4 \
   --stream-text \
-  --prompt "Inspect package.json and src/index.mjs and summarize the architecture."
+  --prompt "Inspect src/index.mjs and propose a clean patch to add a helper export."
 
-# Resolve a WAITING_HUMAN approval gate (non-read tool)
+# Resolve a WAITING_HUMAN Unified Diff approval gate (non-read tool)
 web-ai-subagent approve <jobId> <callId> --yes     # approve, re-verify TOCTOU, execute & resume
 web-ai-subagent approve <jobId> <callId> --no      # deny & let model finish gracefully
 web-ai-subagent approve <jobId> <callId> --abort   # abort immediately with zero cloud follow-up
+
+# Gemini Plus: Canvas / Image auto-download + @app / @skill mentions
+web-ai-subagent run \
+  --provider gemini-plus \
+  --gemini-tool image \
+  --prompt "Create a crisp minimalist vector-style architecture diagram." --json
+web-ai-subagent run \
+  --provider gemini-plus \
+  --gemini-app drive,docs,notebook \
+  --gemini-tool canvas \
+  --prompt "Draft a concise Q4 roadmap memo based on my Drive docs." --json
 
 # DeepSeek with DeepThink (深度思考), Web Search (智能搜索), and silent file upload
 web-ai-subagent run \

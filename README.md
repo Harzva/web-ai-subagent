@@ -25,6 +25,7 @@ Zero runtime dependencies · Ego Lite default + Node 22 CDP · Bidirectional Loc
 | ChatAgent | Status | Capabilities | Adapter / Docs |
 | :--- | :---: | :--- | :--- |
 | ✨ **Gemini** (`gemini.google.com`) | ✅ | Standard, Web Search, Deep Research, Task Mode, Thinking L/M/H, Local Bridge detection, Silent Multi-File Upload, Multi-Turn Resume | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
+| 🌟 **Gemini Plus** (`--provider gemini-plus`) | ✅ | Native `@app` / `@skill` picker (`@Drive`, `@Docs`, `@Notebook`, `@Gmail`, `@skill`), `Canvas`, & `制作图片` / Image Generation Auto-Download (`--gemini-tool`, `--gemini-app`) | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
 | 💬 **ChatGPT** (`chatgpt.com`) | ✅ | Standard, Native Web Search, Deep Research, Silent Upload, Code Interpreter Auto-Download, Multi-Turn Resume | [`src/adapters/chatgpt.mjs`](./src/adapters/chatgpt.mjs) |
 | 🧠 **DeepSeek** (`chat.deepseek.com`) | ✅ | Standard, DeepThink (`深度思考`), Web Search (`智能搜索`), Silent Upload, Multi-Turn Resume | [`src/adapters/deepseek.mjs`](./src/adapters/deepseek.mjs) |
 | 🌙 **Kimi** (`kimi.com`) | 🚧 | Planned · Long-document ingestion, Kimi Researcher & PPT/Doc export downloads *(PR Welcome)* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
@@ -137,6 +138,7 @@ Opt-in (`--tools none` by default) host-authoritative multi-hop tool calling let
 | Local Tool / Bridge | Risk | Status | Security Guarantee | Docs |
 | :--- | :---: | :---: | :--- | :--- |
 | 📂 **`fs_list` / `fs_read` / `fs_grep`** | `read` | ✅ | `realpathSync` confinement (rejects `/` & `$HOME`), pre-read credential denylist (`.env*`, `.ssh/`, `*.pem`), FIFO/binary guard, post-read secret redaction & `16 KiB` cap | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| ✍️ **`fs_write` / `fs_patch` + Git Audit** | `write` | ✅ | Pure-backend atomic writes (`--tools write` only, never in `readonly`/`none`); pre-park Unified Diff preview, `"__NEW_FILE__"` & SHA-256 TOCTOU defense, `workspace_changes` Git audit | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 🧩 **`skill_list` / `skill_read`** | `read` | ✅ | Zero skills exposed by default; reads only opted-in `--allow-skill` `SKILL.md` & `references/**` through secret redactor | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 📄 **`skill_markitdown` / `skill_aihot`** | `read` | ✅ | Built-in read-only CLI presets advertised only when probed on host; `shell: false`, minimal scrubbed `env`, no URLs | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | ⚙️ **Custom `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | Loaded only from `--tool-config` or `~/.config/web-ai-subagent/tool-bridge.json` (never from `--workspace`); defaults to `risk: "exec"` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
@@ -155,8 +157,21 @@ web-ai-subagent run \
   --stream-text \
   --prompt "Inspect package.json and src/index.mjs and explain the exports."
 
-# Approve, deny, or abort a paused WAITING_HUMAN non-read tool call
+# Run a controlled write session (Unified Diff preview + WAITING_HUMAN approval + Git audit)
+web-ai-subagent run \
+  --provider deepseek \
+  --tools write \
+  --workspace ./my-repo \
+  --max-tool-hops 4 \
+  --stream-text \
+  --prompt "Inspect src/index.mjs and propose a clean patch to add a helper export."
+
+# Approve, deny, or abort a paused WAITING_HUMAN non-read tool call (with Unified Diff & TOCTOU check)
 web-ai-subagent approve <jobId> <callId> --yes|--no|--abort
+
+# Gemini Plus: Canvas / Image auto-download + @app mentions
+web-ai-subagent run --provider gemini-plus --gemini-tool image --prompt "Draw a crisp system diagram" --json
+web-ai-subagent run --provider gemini-plus --gemini-app drive,docs,notebook --gemini-tool canvas --prompt "Draft Q4 memo" --json
 ```
 
 ---

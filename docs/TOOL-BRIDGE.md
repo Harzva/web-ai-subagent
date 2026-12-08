@@ -52,6 +52,8 @@ Every local file read and CLI output passes through two mandatory defense layers
 | `fs_list` | `read` | Bounded directory listing inside `--workspace` (skips `.git`, `node_modules`, symlink dirs) |
 | `fs_read` | `read` | Bounded line-range text file reader (`start_line`, `max_lines`) through sandbox + redactor |
 | `fs_grep` | `read` | Workspace search (literal substring by default, 2000ms wall-clock cutoff, ReDoS guard) |
+| `fs_write` | `write` | Controlled atomic file create/overwrite inside `--workspace` (`<= 256 KiB`, Unified Diff preview, **always** requires `WAITING_HUMAN` approval; never in `readonly`/`none`) |
+| `fs_patch` | `write` | Controlled exact-target search-and-replace patch inside `--workspace` (pre-park target validation, Unified Diff preview, **always** requires `WAITING_HUMAN` approval; never in `readonly`/`none`) |
 | `skill_list` | `read` | Lists **only** explicitly opted-in `--allow-skill <csv>` skills (zero skills exposed by default) |
 | `skill_read` | `read` | Confined `realpathSync` reader for `SKILL.md` & `references/**` of allowed skills |
 | `skill_markitdown` | `read` | Built-in CLI preset (advertised only when probed on host); local workspace path only, no URLs |
@@ -80,10 +82,20 @@ web-ai-subagent tools list --tools readonly --workspace ./my-repo --json
   web-ai-subagent approve <jobId> <callId> --abort   # abort immediately; ZERO further messages sent to cloud AI
   ```
 - Atomic CAS prevents double-submission (`APPROVAL_CONFLICT`, HTTP `409` / exit `2`) and rejects mutated workspace files before executing (`TOCTOU_HASH_MISMATCH`).
+- For `fs_write` / `fs_patch`:
+  - `buildWriteApprovalPreview()` runs **before** parking: if a `fs_patch` target is missing or targets a denied credential file (`.env*`, `.git/config`, `.ssh/`, `*.pem`), the runner returns an immediate non-mutating error hop instead of disturbing the human.
+  - Valid write proposals render a deterministic **Unified Diff** (`--- a/...`, `+++ b/...`, `@@`, `-`/`+` lines, `+N / -M` stats) in CLI output and `:3858`'s Approval Card.
+  - New file creation records the `"__NEW_FILE__"` sentinel in `base_file_hashes`; if another process creates that file while parked, `approve --yes` fails closed with `TOCTOU_HASH_MISMATCH`.
 
 ---
 
-## 5. Intra-Hop Pacing & Quota Accounting
+## 5. Git Workspace Audit (`workspace_changes`)
+
+When `--workspace` is configured, `src/tools/git-audit.mjs` captures a baseline before execution (`captureWorkspaceBaseline`) and computes `workspace_changes` on completion or approval (`computeWorkspaceChanges`), returning `{ git_available, head_before, created, modified, diff_stat, write_count }` across CLI JSON, `:3858` UI, and MCP responses (works cleanly in both Git and non-Git directories).
+
+---
+
+## 6. Intra-Hop Pacing & Quota Accounting
 
 - Every hop debits `1` message from the unified atomic `rate-ledger.json` (no hidden bursts).
 - **Safe mode**: Enforces elapsed-aware send-to-send intra-hop pacing (`max(3000ms, target15to25s - elapsedSinceLastSendMs)`) while preserving `30–45s` cooldown across separate jobs.

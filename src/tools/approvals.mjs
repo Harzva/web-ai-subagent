@@ -29,6 +29,7 @@ import { createToolRegistry } from "./registry.mjs";
 export const JOB_STATE_SCHEMA_VERSION = 2;
 export const DEFAULT_APPROVAL_TTL_MS = 15 * 60 * 1000;
 export const VALID_APPROVAL_DECISIONS = new Set(["approve", "deny", "abort"]);
+export const NEW_FILE_SENTINEL = "__NEW_FILE__";
 
 const APPROVAL_LOCK_STALE_MS = 10_000;
 const PATH_ARG_KEYS = [
@@ -308,6 +309,8 @@ export function computeFileHashes(wsRoot, candidatePaths = []) {
 
 /**
  * Re-compute hashes for all entries in `baseFileHashes` and detect any workspace mutation.
+ * Supports BOTH `null` and `"__NEW_FILE__"` sentinels for newly created files:
+ * if the file was created while parked in `WAITING_HUMAN`, fails with a mismatch.
  */
 export function verifyBaseFileHashes(wsRoot, baseFileHashes = {}) {
   if (!baseFileHashes || typeof baseFileHashes !== "object") {
@@ -320,6 +323,7 @@ export function verifyBaseFileHashes(wsRoot, baseFileHashes = {}) {
   const realRoot = assertValidWorkspaceRoot(wsRoot);
   const mismatches = [];
   for (const [relPath, expectedHash] of entries) {
+    const expectsAbsent = expectedHash === null || expectedHash === NEW_FILE_SENTINEL;
     let actualHash = null;
     try {
       const resolved = resolveCandidateForHash(realRoot, relPath);
@@ -337,7 +341,16 @@ export function verifyBaseFileHashes(wsRoot, baseFileHashes = {}) {
       });
       continue;
     }
-    if (actualHash !== expectedHash) {
+    if (expectsAbsent) {
+      if (actualHash !== null) {
+        mismatches.push({
+          path: relPath,
+          expected: expectedHash,
+          actual: actualHash,
+          reason: "new_file_created_while_parked",
+        });
+      }
+    } else if (actualHash !== expectedHash) {
       mismatches.push({
         path: relPath,
         expected: expectedHash,
@@ -366,6 +379,10 @@ export function buildPendingApprovalRecord({
   nowMs = Date.now(),
   hopIndex = 0,
   candidatePaths = null,
+  preview = null,
+  baseFileHashes = null,
+  affectedFiles = null,
+  diffStats = null,
 } = {}) {
   const toolName = String(call?.tool || "").trim();
   const callId = String(call?.call_id || "").trim();
@@ -374,10 +391,22 @@ export function buildPendingApprovalRecord({
   const pathsToHash = Array.isArray(candidatePaths)
     ? candidatePaths
     : extractCandidateFilePaths(canonicalArgs);
-  const baseFileHashes = wsRoot && pathsToHash.length > 0
-    ? computeFileHashes(wsRoot, pathsToHash)
-    : {};
+  const resolvedBaseHashes =
+    baseFileHashes && typeof baseFileHashes === "object"
+      ? { ...baseFileHashes }
+      : wsRoot && pathsToHash.length > 0
+        ? computeFileHashes(wsRoot, pathsToHash)
+        : {};
   const safeTtlMs = Math.max(10_000, Number(ttlMs) || DEFAULT_APPROVAL_TTL_MS);
+
+  const effectivePreview =
+    typeof preview === "string" && preview.trim()
+      ? redactSecrets(preview).text.slice(0, 16384)
+      : buildApprovalPreview({ tool: toolName, args: canonicalArgs, toolSpec });
+  const resolvedAffected =
+    Array.isArray(affectedFiles) && affectedFiles.length > 0
+      ? affectedFiles.map(String)
+      : Object.keys(resolvedBaseHashes);
 
   return {
     call_id: callId,
@@ -385,8 +414,10 @@ export function buildPendingApprovalRecord({
     risk: toolSpec?.risk || "exec",
     canonical_args: canonicalArgs,
     args_hash: argsHash,
-    base_file_hashes: baseFileHashes,
-    preview: buildApprovalPreview({ tool: toolName, args: canonicalArgs, toolSpec }),
+    base_file_hashes: resolvedBaseHashes,
+    affected_files: resolvedAffected,
+    diff_stats: diffStats && typeof diffStats === "object" ? { ...diffStats } : null,
+    preview: effectivePreview,
     created_at: new Date(nowMs).toISOString(),
     expires_at: new Date(nowMs + safeTtlMs).toISOString(),
     status: "pending",
@@ -416,6 +447,8 @@ export function parkJobForApproval(stateDir, jobId, pendingApproval, extra = {})
     tool: pendingApproval.tool,
     risk: pendingApproval.risk,
     args_hash: pendingApproval.args_hash,
+    affected_files: Array.isArray(pendingApproval.affected_files) ? pendingApproval.affected_files : [],
+    diff_stats: pendingApproval.diff_stats || null,
     preview: pendingApproval.preview,
     expires_at: pendingApproval.expires_at,
     hop_index: pendingApproval.hop_index ?? 0,
@@ -901,6 +934,79 @@ export async function resolveJobApproval(
     duration_ms: durationMs,
   };
 
+  // Track written file metadata & refresh workspace_changes (Git Audit) when executing a write tool
+  const existingWrittenRecords = Array.isArray(claimedState.written_records)
+    ? [...claimedState.written_records]
+    : [];
+  let updatedWrittenRecords = existingWrittenRecords;
+  let workspaceChanges = claimedState.workspace_changes || null;
+
+  if (execRes.ok && (pending.risk === "write" || pending.tool === "fs_write" || pending.tool === "fs_patch")) {
+    const wr = execRes.write_record && typeof execRes.write_record === "object" ? execRes.write_record : null;
+    const targetPath =
+      wr?.path ||
+      execRes.path ||
+      execRes.meta?.path ||
+      (Array.isArray(pending.affected_files) && pending.affected_files[0]) ||
+      pending.canonical_args?.path ||
+      null;
+    const expectedBase = targetPath && pending.base_file_hashes ? pending.base_file_hashes[targetPath] : undefined;
+    const isNewFile =
+      typeof wr?.is_new_file === "boolean"
+        ? wr.is_new_file
+        : typeof execRes.is_new_file === "boolean"
+          ? execRes.is_new_file
+          : typeof execRes.meta?.is_new_file === "boolean"
+            ? execRes.meta.is_new_file
+            : Boolean(pending.diff_stats?.isNewFile || expectedBase === NEW_FILE_SENTINEL || expectedBase === null);
+    if (targetPath) {
+      updatedWrittenRecords = [
+        ...existingWrittenRecords,
+        {
+          path: targetPath,
+          tool: pending.tool,
+          call_id: normCallId,
+          is_new_file: isNewFile,
+          bytes_written: wr?.bytes_written ?? execRes.bytes_written ?? execRes.meta?.bytes_written ?? null,
+          sha256: wr?.sha256 ?? execRes.sha256 ?? execRes.meta?.sha256 ?? null,
+          diff_summary: wr?.diff_summary ?? execRes.diff_summary ?? execRes.meta?.diff_summary ?? null,
+          ts: new Date().toISOString(),
+        },
+      ];
+    }
+    if (wsRoot) {
+      try {
+        const gitAudit = await import("./git-audit.mjs");
+        if (typeof gitAudit.computeWorkspaceChanges === "function") {
+          workspaceChanges = await gitAudit.computeWorkspaceChanges(
+            wsRoot,
+            claimedState.workspace_baseline || null,
+            updatedWrittenRecords
+          );
+        }
+      } catch {
+        // Fallback when git-audit.mjs is not yet present or fails
+        const created = [];
+        const modified = [];
+        for (const rec of updatedWrittenRecords) {
+          if (rec.is_new_file) {
+            if (!created.includes(rec.path)) created.push(rec.path);
+          } else if (!modified.includes(rec.path)) {
+            modified.push(rec.path);
+          }
+        }
+        workspaceChanges = {
+          git_available: false,
+          head_before: null,
+          created,
+          modified,
+          diff_stat: null,
+          write_count: updatedWrittenRecords.length,
+        };
+      }
+    }
+  }
+
   const nextState = patchJobState(stateDir, jobId, {
     schemaVersion: JOB_STATE_SCHEMA_VERSION,
     status: "running",
@@ -910,6 +1016,8 @@ export async function resolveJobApproval(
     hop_count: nextHopCount,
     tool_hops: [...existingHops, hopEntry],
     redactions_count: totalRedactions,
+    written_records: updatedWrittenRecords,
+    ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
     resume_tool_envelope: envelope.prompt,
     tool_loop_state: {
       ...loopState,
@@ -921,6 +1029,14 @@ export async function resolveJobApproval(
       protocol_error_streak: 0,
     },
   });
+
+  if (workspaceChanges) {
+    appendEvent(paths.jobDir, "WORKSPACE_DIFF_CAPTURED", {
+      job_id: jobId,
+      call_id: normCallId,
+      ...workspaceChanges,
+    });
+  }
 
   appendEvent(paths.jobDir, "TOOL_APPROVAL_RESOLVED", {
     job_id: jobId,

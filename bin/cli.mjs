@@ -81,8 +81,22 @@ const BOOLEAN_FLAGS = new Set([
   "wechat-alert",
 ]);
 
-const REPEATABLE_FLAGS = new Set(["file", "allow-dir", "skill", "allow-skill"]);
+const REPEATABLE_FLAGS = new Set(["file", "allow-dir", "skill", "allow-skill", "gemini-app"]);
 const VALID_ROUTE_MODES = new Set(["new", "auto"]);
+const VALID_GEMINI_TOOLS = new Set(["canvas", "image", "video", "music"]);
+const VALID_GEMINI_APPS = new Set([
+  "skill",
+  "drive",
+  "docs",
+  "sheets",
+  "gmail",
+  "calendar",
+  "keep",
+  "tasks",
+  "photos",
+  "notebook",
+  "workspace",
+]);
 
 function readPackageMeta() {
   try {
@@ -143,6 +157,7 @@ function parseArgs(argv) {
     "allow-dir": [],
     skill: [],
     "allow-skill": [],
+    "gemini-app": [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -200,10 +215,11 @@ function printHelp() {
 (CLI aliases: web-ai-subagent | web-ai-research | MCP: web-ai-subagent-mcp)
 
 Usage:
-  web-ai-subagent submit --provider <gemini|chatgpt|deepseek> [--model <name>]
+  web-ai-subagent submit --provider <gemini|gemini-plus|chatgpt|deepseek> [--model <name>]
                          [--task | --deep-research | --search]
                          [--thinking <on|low|medium|high|off>]
-                         [--tools <none|readonly|all|csv>] [--workspace <dir>]
+                         [--gemini-tool <canvas|image|video|music>] [--gemini-app <csv>]
+                         [--tools <none|readonly|write|all|csv>] [--workspace <dir>]
                          [--skill <dir>]... [--allow-skill <csv>]...
                          [--max-tool-hops <1..10>] [--tool-config <path>]
                          [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
@@ -218,10 +234,11 @@ Usage:
                          [--state-dir <dir>] [--json]
 
   web-ai-subagent run --job-id <id> [--stream | --stream-text] [--state-dir <dir>] [--json]
-  web-ai-subagent run --provider <gemini|chatgpt|deepseek> [--model <name>]
+  web-ai-subagent run --provider <gemini|gemini-plus|chatgpt|deepseek> [--model <name>]
                       [--task | --deep-research | --search]
                       [--thinking <on|low|medium|high|off>]
-                      [--tools <none|readonly|all|csv>] [--workspace <dir>]
+                      [--gemini-tool <canvas|image|video|music>] [--gemini-app <csv>]
+                      [--tools <none|readonly|write|all|csv>] [--workspace <dir>]
                       [--skill <dir>]... [--allow-skill <csv>]...
                       [--max-tool-hops <1..10>] [--tool-config <path>]
                       [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
@@ -236,7 +253,7 @@ Usage:
                       [--stream | --stream-text] [--state-dir <dir>] [--json]
 
   web-ai-subagent approve <jobId> <callId> (--yes | --no | --abort) [--state-dir <dir>] [--json]
-  web-ai-subagent tools list [--tools <none|readonly|all|csv>] [--workspace <dir>]
+  web-ai-subagent tools list [--tools <none|readonly|write|all|csv>] [--workspace <dir>]
                              [--skill <dir>]... [--allow-skill <csv>]... [--tool-config <path>] [--json]
 
   web-ai-subagent compare [--providers <gemini,chatgpt,deepseek> | --all]
@@ -331,14 +348,16 @@ function getKnownProvidersSet() {
 }
 
 function validateProvider(provider) {
+  const norm = String(provider || "").trim().toLowerCase();
+  if (norm === "gemini-plus") return "gemini";
   const known = getKnownProvidersSet();
-  if (!provider || !known.has(provider)) {
+  if (!norm || !known.has(norm)) {
     throw new PreconditionError(
       "INVALID_PROVIDER",
-      `Invalid or missing --provider "${provider || ""}". Expected "gemini", "chatgpt", or "deepseek".`
+      `Invalid or missing --provider "${provider || ""}". Expected "gemini", "gemini-plus", "chatgpt", or "deepseek".`
     );
   }
-  return provider;
+  return norm;
 }
 
 function validateDriverSafetyAndSessionFlags(flags) {
@@ -440,6 +459,46 @@ function validateDriverSafetyAndSessionFlags(flags) {
     ? flags["tool-config"].trim()
     : null;
 
+  const rawProvider = String(flags.provider || "").trim().toLowerCase();
+  const isGeminiPlusAlias = rawProvider === "gemini-plus";
+
+  let geminiTool = null;
+  if (flags["gemini-tool"] !== undefined && flags["gemini-tool"] !== null && flags["gemini-tool"] !== false) {
+    const gt = flags["gemini-tool"] === true ? "" : String(flags["gemini-tool"]).trim().toLowerCase();
+    if (!VALID_GEMINI_TOOLS.has(gt)) {
+      throw new PreconditionError(
+        "INVALID_GEMINI_TOOL",
+        `Invalid --gemini-tool "${gt}". Expected one of: canvas, image, video, music.`
+      );
+    }
+    geminiTool = gt;
+  }
+
+  const geminiApps = [];
+  if (Array.isArray(flags["gemini-app"])) {
+    for (const entry of flags["gemini-app"]) {
+      for (const rawApp of String(entry || "").split(",")) {
+        const app = rawApp.trim().toLowerCase().replace(/^@/, "");
+        if (!app) continue;
+        if (!VALID_GEMINI_APPS.has(app)) {
+          throw new PreconditionError(
+            "INVALID_GEMINI_APP",
+            `Invalid --gemini-app "${rawApp}". Expected one of: ${Array.from(VALID_GEMINI_APPS).join(", ")}.`
+          );
+        }
+        if (!geminiApps.includes(app)) geminiApps.push(app);
+      }
+    }
+  }
+
+  const geminiPlus = Boolean(isGeminiPlusAlias || geminiTool || geminiApps.length > 0);
+  if ((geminiTool || geminiApps.length > 0) && rawProvider && rawProvider !== "gemini" && rawProvider !== "gemini-plus") {
+    throw new PreconditionError(
+      "ERR_UNSUPPORTED_CAPABILITY",
+      `--gemini-tool and --gemini-app are only supported for provider "gemini" / "gemini-plus" (received "${rawProvider}").`
+    );
+  }
+
   if (tools.toLowerCase() !== "none" && workspace) {
     const resolvedWs = path.resolve(workspace);
     const homeDir = path.resolve(os.homedir());
@@ -468,6 +527,10 @@ function validateDriverSafetyAndSessionFlags(flags) {
     allowSkills,
     maxToolHops,
     toolConfig,
+    geminiPlus,
+    geminiTool,
+    geminiApps,
+    normalizedProvider: isGeminiPlusAlias ? "gemini" : flags.provider,
   };
 }
 
@@ -478,7 +541,7 @@ function buildValidatedSpec(stateDir, flags) {
 
   const spec = normalizeRunSpec(
     {
-      provider: flags.provider,
+      provider: extra.normalizedProvider,
       deepResearch: Boolean(flags["deep-research"]),
       task: Boolean(flags.task),
       search: Boolean(flags.search),
@@ -504,6 +567,9 @@ function buildValidatedSpec(stateDir, flags) {
       allowSkills: extra.allowSkills,
       maxToolHops: extra.maxToolHops,
       toolConfig: extra.toolConfig,
+      geminiPlus: extra.geminiPlus,
+      geminiTool: extra.geminiTool,
+      geminiApps: extra.geminiApps,
       files: Array.isArray(flags.file) ? flags.file : [],
       timeoutSec: flags["timeout-sec"],
       source: typeof flags.source === "string" ? flags.source : "cli",
@@ -535,6 +601,9 @@ function buildValidatedSpec(stateDir, flags) {
     allowSkills: Array.isArray(spec.allowSkills) ? spec.allowSkills : extra.allowSkills,
     maxToolHops: Number.isInteger(spec.maxToolHops) ? spec.maxToolHops : extra.maxToolHops,
     toolConfig: spec.toolConfig ?? extra.toolConfig ?? null,
+    geminiPlus: Boolean(spec.geminiPlus ?? extra.geminiPlus),
+    geminiTool: spec.geminiTool ?? extra.geminiTool ?? null,
+    geminiApps: Array.isArray(spec.geminiApps) ? spec.geminiApps : extra.geminiApps,
   };
 }
 
@@ -575,6 +644,10 @@ function formatStatusResponse(state) {
     redactions_count: Number(state.redactions_count || 0),
     pending_approval: pendingApproval,
     approval_command: approvalCommand,
+    workspace_changes: state.workspace_changes || null,
+    gemini_plus: Boolean(state.gemini_plus),
+    gemini_tool: state.gemini_tool || null,
+    gemini_apps: Array.isArray(state.gemini_apps) ? state.gemini_apps : [],
     session_ref: state.session_ref || null,
     continue_last: Boolean(state.continue_last),
     topic: state.topic || state.session?.topic || null,
@@ -649,6 +722,9 @@ function createInitialJob(
     allowSkills = [],
     maxToolHops = 4,
     toolConfig = null,
+    geminiPlus = false,
+    geminiTool = null,
+    geminiApps = [],
     filePaths,
     localBridge,
     onApproval,
@@ -690,10 +766,14 @@ function createInitialJob(
     allow_skills: Array.isArray(allowSkills) ? allowSkills : [],
     max_tool_hops: Number.isInteger(maxToolHops) ? maxToolHops : 4,
     tool_config: toolConfig || null,
+    gemini_plus: Boolean(geminiPlus),
+    gemini_tool: geminiTool || null,
+    gemini_apps: Array.isArray(geminiApps) ? geminiApps : [],
     tool_hops: [],
     hop_count: 0,
     redactions_count: 0,
     pending_approval: null,
+    workspace_changes: null,
     session: null,
     downloaded_files: [],
     files,
@@ -743,6 +823,9 @@ function createInitialJob(
     workspace: workspace || null,
     allow_skills: Array.isArray(allowSkills) ? allowSkills : [],
     max_tool_hops: Number.isInteger(maxToolHops) ? maxToolHops : 4,
+    gemini_plus: Boolean(geminiPlus),
+    gemini_tool: geminiTool || null,
+    gemini_apps: Array.isArray(geminiApps) ? geminiApps : [],
     files,
     local_bridge: localBridge || "off",
     on_approval: onApproval || "abort",
@@ -896,6 +979,9 @@ async function cmdSubmit(stateDir, flags) {
     workspace: spec.workspace,
     allow_skills: spec.allowSkills,
     max_tool_hops: spec.maxToolHops,
+    gemini_plus: Boolean(spec.geminiPlus),
+    gemini_tool: spec.geminiTool || null,
+    gemini_apps: Array.isArray(spec.geminiApps) ? spec.geminiApps : [],
     files: spec.filePaths,
     local_bridge: spec.localBridge,
     on_approval: spec.onApproval,
@@ -966,6 +1052,9 @@ function emitStreamEvent(ev, rawTextMode, tracker) {
       process.stderr.write(
         `[waiting_human] approval required for ${ev.tool || ""} (${ev.risk || "exec"}): web-ai-subagent approve ${ev.job_id || "<jobId>"} ${ev.call_id || "<callId>"} --yes|--no|--abort\n`
       );
+      if (typeof ev.preview === "string" && ev.preview.trim()) {
+        process.stderr.write(`${ev.preview.trim()}\n`);
+      }
       break;
     case "TOOL_APPROVAL_RESOLVED":
       process.stderr.write(`[approval-resolved] id=${ev.call_id || ""} decision=${ev.decision || ""}\n`);
@@ -975,6 +1064,18 @@ function emitStreamEvent(ev, rawTextMode, tracker) {
         `[tool-loop] hops=${ev.hop_count ?? 0}${ev.redactions_count ? ` redacted=${ev.redactions_count}` : ""}\n`
       );
       break;
+    case "GEMINI_TOOL_VERIFIED":
+      process.stderr.write(`[gemini-tool] ${ev.tool || ev.requested || ""}\n`);
+      break;
+    case "GEMINI_APP_VERIFIED":
+      process.stderr.write(`[gemini-app] ${ev.app || ""}\n`);
+      break;
+    case "WORKSPACE_DIFF_CAPTURED": {
+      const created = Array.isArray(ev.created) ? ev.created.length : 0;
+      const modified = Array.isArray(ev.modified) ? ev.modified.length : 0;
+      process.stderr.write(`[workspace] created=${created} modified=${modified}${ev.diff_stat ? ` (${ev.diff_stat})` : ""}\n`);
+      break;
+    }
     case "MODE_VERIFIED":
       process.stderr.write(`[mode] ${ev.mode || ""}\n`);
       break;
@@ -1077,6 +1178,7 @@ async function cmdRun(stateDir, flags) {
     const redactionsCount = Number(resDoc?.redactions_count ?? finalState.redactions_count ?? 0) || 0;
     const pendingApproval = resDoc?.pending_approval ?? finalState.pending_approval ?? null;
     const approvalCommand = buildApprovalCommand(jobId, pendingApproval);
+    const workspaceChanges = resDoc?.workspace_changes ?? finalState.workspace_changes ?? null;
 
     const payload = resDoc
       ? {
@@ -1092,6 +1194,14 @@ async function cmdRun(stateDir, flags) {
           redactions_count: redactionsCount,
           pending_approval: pendingApproval,
           approval_command: approvalCommand,
+          workspace_changes: workspaceChanges,
+          gemini_plus: Boolean(resDoc.gemini_plus ?? finalState.gemini_plus),
+          gemini_tool: resDoc.gemini_tool ?? finalState.gemini_tool ?? null,
+          gemini_apps: Array.isArray(resDoc.gemini_apps)
+            ? resDoc.gemini_apps
+            : Array.isArray(finalState.gemini_apps)
+              ? finalState.gemini_apps
+              : [],
           session: sessionInfo,
           downloaded_files: downloadedFiles,
           files: Array.isArray(resDoc.files) ? resDoc.files : Array.isArray(finalState.files) ? finalState.files : [],
@@ -1110,6 +1220,7 @@ async function cmdRun(stateDir, flags) {
           redactions_count: redactionsCount,
           pending_approval: pendingApproval,
           approval_command: approvalCommand,
+          workspace_changes: workspaceChanges,
           session: sessionInfo,
           downloaded_files: downloadedFiles,
           ok: finalState.status === "completed",
@@ -1158,14 +1269,25 @@ async function cmdRun(stateDir, flags) {
       if (hopCount > 0 || redactionsCount > 0) {
         process.stderr.write(`[tools] hops=${hopCount}${redactionsCount > 0 ? ` redacted=${redactionsCount}` : ""}\n`);
       }
+      if (workspaceChanges && (workspaceChanges.created?.length || workspaceChanges.modified?.length || workspaceChanges.diff_stat)) {
+        const cr = Array.isArray(workspaceChanges.created) ? workspaceChanges.created.join(", ") : "";
+        const mo = Array.isArray(workspaceChanges.modified) ? workspaceChanges.modified.join(", ") : "";
+        process.stderr.write(
+          `[workspace_changes]${cr ? ` created=[${cr}]` : ""}${mo ? ` modified=[${mo}]` : ""}${workspaceChanges.diff_stat ? ` | ${workspaceChanges.diff_stat}` : ""}\n`
+        );
+      }
       if (telExtra && typeof telExtra.saved_usd_est === "number") {
         process.stderr.write(`[savings] ${formatUsdEst(telExtra.saved_usd_est)} (${telExtra.cost_saved_est?.pricing_label || ""})\n`);
       }
       process.exitCode = EXIT_CODES.OK;
     } else if (finalState.status === "waiting_human" && approvalCommand) {
       process.stderr.write(
-        `[waiting_human] Pending approval for ${pendingApproval?.tool || "tool"} (${pendingApproval?.risk || "exec"}).\nRun: ${approvalCommand}\n`
+        `[waiting_human] Pending approval for ${pendingApproval?.tool || "tool"} (${pendingApproval?.risk || "exec"}).\n`
       );
+      if (typeof pendingApproval?.preview === "string" && pendingApproval.preview.trim()) {
+        process.stderr.write(`--- Approval Preview ---\n${pendingApproval.preview.trim()}\n------------------------\n`);
+      }
+      process.stderr.write(`Run: ${approvalCommand}\n`);
       process.exitCode = exitCode;
     } else {
       process.stderr.write(`[error] ${finalState.error?.code || finalState.status}: ${finalState.error?.message || "Job did not complete"}\n`);
@@ -1398,6 +1520,14 @@ function cmdResult(stateDir, positionals) {
     redactions_count: Number(resDoc?.redactions_count ?? state.redactions_count ?? 0) || 0,
     pending_approval: resPendingApproval,
     approval_command: buildApprovalCommand(jobId, resPendingApproval),
+    workspace_changes: resDoc?.workspace_changes ?? state.workspace_changes ?? null,
+    gemini_plus: Boolean(resDoc?.gemini_plus ?? state.gemini_plus),
+    gemini_tool: resDoc?.gemini_tool ?? state.gemini_tool ?? null,
+    gemini_apps: Array.isArray(resDoc?.gemini_apps)
+      ? resDoc.gemini_apps
+      : Array.isArray(state.gemini_apps)
+        ? state.gemini_apps
+        : [],
     session: resDoc?.session ?? state.session ?? null,
     downloaded_files: Array.isArray(resDoc?.downloaded_files)
       ? resDoc.downloaded_files
@@ -1831,13 +1961,32 @@ async function cmdApprove(stateDir, positionals, flags) {
   const res = await approvalsMod.resolveJobApproval(stateDir, jobId, callId, {
     decision,
     actor: "cli",
+    resumeRunner: flags["no-spawn"]
+      ? undefined
+      : async ({ stateDir: sd, jobId: jid }) =>
+          runResearchJob(sd, jid, {
+            wechatAlert: Boolean(flags["wechat-alert"]),
+          }),
   });
+
+  const paths = getJobPaths(stateDir, jobId);
+  const finalState = res?.state || readJsonSafe(paths.statePath, null);
+  const resDoc = finalState?.status === "completed" ? readJsonSafe(paths.resultPath, null) : null;
+  const markdown =
+    resDoc?.markdown ??
+    (finalState?.status === "completed" && fs.existsSync(paths.markdownPath)
+      ? fs.readFileSync(paths.markdownPath, "utf8")
+      : null);
+  const workspaceChanges = resDoc?.workspace_changes ?? finalState?.workspace_changes ?? null;
+
   printJson({
     ok: true,
     job_id: jobId,
     call_id: callId,
     decision,
     ...res,
+    ...(markdown !== null ? { markdown } : {}),
+    ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
   });
 }
 

@@ -55,6 +55,10 @@ import {
   parkJobForApproval,
 } from "./tools/loop.mjs";
 import {
+  captureWorkspaceBaseline,
+  computeWorkspaceChanges,
+} from "./tools/git-audit.mjs";
+import {
   TERMINAL_STATUSES,
   ensureStateDirs,
   getJobPaths,
@@ -385,6 +389,9 @@ const {
   downloadArtifacts = true,
   downloadsDir = null,
   toolLoop = null,
+  geminiPlus = false,
+  geminiTool = null,
+  geminiApps = [],
   profile = {},
   prompt,
   adapter,
@@ -420,6 +427,8 @@ const PRECONDITION_CODES = new Set([
   "MISSING_WORKSPACE",
   "FORBIDDEN_WORKSPACE_ROOT",
   "INVALID_MAX_TOOL_HOPS",
+  "INVALID_GEMINI_TOOL",
+  "INVALID_GEMINI_APP",
   "APPROVAL_NOT_FOUND",
   "APPROVAL_CONFLICT",
   "INVALID_APPROVAL_DECISION",
@@ -2486,6 +2495,7 @@ async function inspectConversationState(baselineTurns) {
     let targetThoughtText = "";
     let actionBarVisible = false;
     let copyBtnReady = false;
+    let generatedImageCount = 0;
 
     if (turnCount > baselineTurns) {
       targetTurnIndex = turnCount - 1;
@@ -2506,6 +2516,17 @@ async function inspectConversationState(baselineTurns) {
         }
       }
       targetText = bestText;
+      const imgNode = turnPack.nodes[targetTurnIndex];
+      if (imgNode) {
+        const imgs = Array.from(imgNode.querySelectorAll("img"));
+        for (const img of imgs) {
+          if (!isVis(img)) continue;
+          if (img.closest("message-actions, .response-footer, .avatar, [data-testid*='avatar'], [class*='avatar']")) continue;
+          if ((img.naturalWidth || 0) >= 256 && (img.naturalHeight || 0) >= 256) {
+            generatedImageCount += 1;
+          }
+        }
+      }
     }
 
     const hasReportPanel = reportPanelText.length > targetText.length + 120;
@@ -2565,6 +2586,8 @@ async function inspectConversationState(baselineTurns) {
       approvalCardId: approvalState.id || null,
       planBtnVisible: planBtnState.found,
       hasReportPanel,
+      hasGeneratedImage: generatedImageCount > 0,
+      generatedImageCount,
     };
   }, { adapter, baselineTurns });
 }
@@ -2823,7 +2846,11 @@ async function collectTurnArtifacts(baselineTurns) {
     }
     if (turns.length <= baselineTurns) return [];
     const targetTurn = turns[turns.length - 1];
-    const extraSels = (adapter.selectors.artifactDownloadLink || []).map((c) => ({
+    const extraSels = [
+      ...(adapter.selectors.artifactDownloadLink || []),
+      ...(adapter.selectors.generatedImageDownloadBtn || []),
+      ...(adapter.selectors.canvasDownloadBtn || []),
+    ].map((c) => ({
       css: c.css,
       textRegex: c.textRegex || null,
     }));
@@ -2948,7 +2975,7 @@ async function collectTurnArtifacts(baselineTurns) {
 
     for (const img of imgs) {
       if (!isVis(img)) continue;
-      if (img.closest("button, message-actions, .response-footer, .avatar, [data-testid*='avatar'], [class*='avatar']")) continue;
+      if (img.closest("message-actions, .response-footer, .avatar, [data-testid*='avatar'], [class*='avatar']")) continue;
       const w = img.naturalWidth || 0;
       const h = img.naturalHeight || 0;
       if (w < 256 || h < 256) continue;
@@ -3189,7 +3216,165 @@ try {
     await uploadAttachedFiles();
   }
 
-  // Re-resolve composer after mode/model/upload (layout may shift)
+  // === STEP 4b: Gemini Plus Tool (+ menu: Canvas / image / video / music) & @App Mentions ===
+  let geminiAppsInjectedInComposer = false;
+
+  async function activateGeminiPlusTool(toolKey) {
+    if (provider !== "gemini" || !toolKey) return;
+    const menuBtn = await resolveElement("toolsMenuBtn", adapter.selectors.toolsMenuBtn || [], { scrollIntoView: true });
+    if (menuBtn.found) {
+      await clickResolved(menuBtn, "open Gemini Plus tools menu");
+      await page.waitForTimeout(550);
+    } else {
+      await domClickFirst(adapter.selectors.toolsMenuBtn || []);
+      await page.waitForTimeout(550);
+    }
+
+    const fallbackRxMap = {
+      canvas: "^\\\\s*Canvas\\\\b|\\\\bCanvas\\\\b",
+      image: "制作图片|create\\\\s+image|imagen",
+      video: "制作视频|create\\\\s+video|veo",
+      music: "制作音乐|create\\\\s+music|lyria",
+    };
+    const perToolCands = adapter.selectors.geminiToolMenuItems?.[toolKey];
+    const rxStr = adapter.geminiToolMenuItems?.[toolKey]?.textRegex || fallbackRxMap[toolKey] || toolKey;
+    const itemCandidates = Array.isArray(perToolCands) && perToolCands.length > 0
+      ? perToolCands
+      : (adapter.selectors.geminiToolMenuItem || [
+          { id: "gemini.plus.tool_fallback", tier: 1, css: '.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button' },
+        ]).map((c) => ({ ...c, textRegex: rxStr }));
+
+    let matched = await resolveElement("geminiTool:" + toolKey, itemCandidates, { scrollIntoView: true });
+    let via = null;
+    let label = matched.text || toolKey;
+    if (matched.found) {
+      await clickResolved(matched, "select Gemini tool " + toolKey);
+      via = matched.id + ":mouse_click";
+      await page.waitForTimeout(500);
+    } else {
+      const domRes = await domClickFirst(itemCandidates);
+      if (domRes.clicked) {
+        via = domRes.id + ":dom_click";
+        label = domRes.text || toolKey;
+        await page.waitForTimeout(500);
+      }
+    }
+
+    if (!via) {
+      await page.keyboard.press("Escape").catch(() => {});
+      if (!allowDegraded) {
+        throw makePreconditionError(
+          "ERR_UNSUPPORTED_CAPABILITY",
+          "Gemini Plus tool '" + toolKey + "' was not found in the tools (+) menu. Pass --allow-degraded to continue without it.",
+          { gemini_tool: toolKey }
+        );
+      }
+      appendEvent("STATUS_WARNING", {
+        code: "GEMINI_TOOL_UNAVAILABLE",
+        tool: toolKey,
+        message: "Gemini Plus tool '" + toolKey + "' not found; continuing (--allow-degraded).",
+      });
+      return;
+    }
+
+    appendEvent("GEMINI_TOOL_VERIFIED", {
+      provider: "gemini",
+      tool: toolKey,
+      label,
+      via,
+    });
+    updatePhase("submitting", "gemini_tool_verified", { gemini_tool: toolKey });
+  }
+
+  async function activateGeminiAtApps(appList) {
+    if (provider !== "gemini" || !Array.isArray(appList) || appList.length === 0) return false;
+    composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+    if (!composer.found) return false;
+
+    // Clear draft ONCE before inserting @app chips so selected chips stay intact for Step 5!
+    await clearComposerDraftIfNeeded(composer);
+
+    const optBase = adapter.selectors.atMentionOption || [
+      { id: "gemini.at.overlay_option", tier: 1, css: '.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container button' },
+    ];
+    let selectedAny = false;
+
+    for (const appKey of appList) {
+      const patternStr =
+        adapter.selectors.atMentionApps?.[appKey] ||
+        adapter.atMentionApps?.[appKey]?.textRegex ||
+        appKey;
+      const appCandidates = optBase.map((c) => ({ ...c, textRegex: patternStr }));
+
+      await clickResolved(composer, "focus composer for @" + appKey);
+      await page.waitForTimeout(150);
+      await page.keyboard.insertText("@");
+      await page.waitForTimeout(500);
+
+      let opt = await resolveElement("atMention:" + appKey, appCandidates, { scrollIntoView: true });
+      if (!opt.found) {
+        await page.keyboard.insertText(appKey);
+        await page.waitForTimeout(400);
+        opt = await resolveElement("atMention:" + appKey, appCandidates, { scrollIntoView: true });
+      }
+
+      let via = null;
+      let label = opt.text || appKey;
+      if (opt.found) {
+        await clickResolved(opt, "select @" + appKey);
+        via = opt.id + ":mouse_click";
+        await page.waitForTimeout(350);
+      } else {
+        const domRes = await domClickFirst(appCandidates);
+        if (domRes.clicked) {
+          via = domRes.id + ":dom_click";
+          label = domRes.text || appKey;
+          await page.waitForTimeout(350);
+        }
+      }
+
+      if (!via) {
+        await page.keyboard.press("Escape").catch(() => {});
+        if (!allowDegraded) {
+          throw makePreconditionError(
+            "ERR_UNSUPPORTED_CAPABILITY",
+            "Gemini @app mention '" + appKey + "' was not found in the @ menu. Pass --allow-degraded to continue without it.",
+            { gemini_app: appKey }
+          );
+        }
+        appendEvent("STATUS_WARNING", {
+          code: "GEMINI_APP_UNAVAILABLE",
+          app: appKey,
+          message: "Gemini @app '" + appKey + "' not found; continuing (--allow-degraded).",
+        });
+        continue;
+      }
+
+      selectedAny = true;
+      appendEvent("GEMINI_APP_VERIFIED", {
+        provider: "gemini",
+        app: appKey,
+        label,
+        via,
+      });
+    }
+
+    if (selectedAny) {
+      updatePhase("submitting", "gemini_apps_verified", { gemini_apps: appList });
+    }
+    return selectedAny;
+  }
+
+  if (provider === "gemini" && geminiTool) {
+    updatePhase("submitting", "activating_gemini_tool");
+    await activateGeminiPlusTool(geminiTool);
+  }
+  if (provider === "gemini" && Array.isArray(geminiApps) && geminiApps.length > 0) {
+    updatePhase("submitting", "activating_gemini_apps");
+    geminiAppsInjectedInComposer = await activateGeminiAtApps(geminiApps);
+  }
+
+  // Re-resolve composer after mode/model/upload/gemini-plus setup (layout may shift)
   composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
   if (!composer.found) {
     throw makeRuntimeError("COMPOSER_LOST_AFTER_MODE_TOGGLE", "Composer disappeared after mode/model/upload setup");
@@ -3238,10 +3423,13 @@ try {
 
     // === STEP 5: Insert prompt & verified submit ===
     updatePhase("submitting", isFollowUpHop ? "entering_tool_hop_prompt" : "entering_prompt");
-    await clearComposerDraftIfNeeded(composer);
+    const keepAtPrefix = !isFollowUpHop && geminiAppsInjectedInComposer;
+    if (!keepAtPrefix) {
+      await clearComposerDraftIfNeeded(composer);
+    }
     await clickResolved(composer, "focus composer");
     await page.waitForTimeout(200);
-    await page.keyboard.insertText(turnPrompt);
+    await page.keyboard.insertText(keepAtPrefix ? " " + turnPrompt : turnPrompt);
     await page.waitForTimeout(800);
 
     const preSubmitUrl = await page.url().catch(() => "");
@@ -3687,7 +3875,12 @@ try {
 
       const textSilent = !textChangedThisTick && snap.textSample === lastSample;
       const thinkingSilent = !thinkingChangedThisTick && snap.thoughtSample === lastThoughtSample;
-      const effectiveMinChars = (snap.actionBarVisible || snap.sendReady) && !snap.stopVisible && !snap.progressVisible && !snap.taskStepLoading ? 2 : minChars;
+      const imageReadyDone = provider === "gemini" && geminiTool === "image" && Boolean(snap.hasGeneratedImage);
+      const effectiveMinChars = imageReadyDone
+        ? 0
+        : (snap.actionBarVisible || snap.sendReady) && !snap.stopVisible && !snap.progressVisible && !snap.taskStepLoading
+          ? 2
+          : minChars;
 
       const turboDefinitiveDone =
         safetyMode === "turbo" &&
@@ -3714,14 +3907,14 @@ try {
       if (mode === "task") {
         const taskQuietTick =
           hasNewTurn &&
-          snap.charCount >= effectiveMinChars &&
+          (snap.charCount >= effectiveMinChars || imageReadyDone) &&
           !snap.stopVisible &&
           !snap.taskStepLoading &&
           !snap.progressVisible &&
           !snap.approvalCardVisible &&
           textSilent &&
           thinkingSilent &&
-          (snap.actionBarVisible || snap.sendReady);
+          (snap.actionBarVisible || snap.sendReady || imageReadyDone);
 
         if (taskQuietTick) {
           consecutiveQuietTicks += 1;
@@ -3766,11 +3959,11 @@ try {
       } else {
         const conjunct123 =
           hasNewTurn &&
-          snap.charCount >= effectiveMinChars &&
+          (snap.charCount >= effectiveMinChars || imageReadyDone) &&
           !snap.stopVisible &&
           !snap.progressVisible &&
           !snap.approvalCardVisible &&
-          (snap.actionBarVisible || snap.hasReportPanel);
+          (snap.actionBarVisible || snap.hasReportPanel || imageReadyDone);
 
         if (conjunct123) {
           if (snap.textSample === lastSample && snap.thoughtSample === lastThoughtSample) {
@@ -4395,6 +4588,21 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
   const existingRedactionsCount = Number(state.redactions_count) || 0;
   const parkedConversationUrl = state.conversation_url || state.url || null;
 
+  // v2.4.0 Gemini Plus fields
+  const geminiTool = state.gemini_tool ?? state.geminiTool ?? null;
+  const geminiApps = Array.isArray(state.gemini_apps)
+    ? state.gemini_apps
+    : Array.isArray(state.geminiApps)
+      ? state.geminiApps
+      : [];
+  const geminiPlus = Boolean(
+    state.gemini_plus ?? state.geminiPlus ?? (provider === "gemini" && (geminiTool || geminiApps.length > 0))
+  );
+  let workspaceBaseline =
+    state.workspace_baseline && typeof state.workspace_baseline === "object"
+      ? state.workspace_baseline
+      : null;
+
   // 1. Pre-lock circuit breaker check
   const cbBefore = getCircuitBreaker(stateDir, provider);
   if (cbBefore.state === "OPEN") {
@@ -4670,7 +4878,7 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
       ? fs.readFileSync(paths.promptPath, "utf8")
       : String(state.prompt || "");
 
-    // Prepare v2.3.0 opt-in tool loop session (zero overhead when tools === "none")
+    // Prepare v2.3.0/v2.4.0 opt-in tool loop session (zero overhead when tools === "none")
     const toolSession = prepareToolLoopSession({
       toolsMode,
       workspace,
@@ -4685,6 +4893,14 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
       existingToolHops,
       existingRedactionsCount,
     });
+
+    const effectiveWorkspace = toolSession.registry?.wsRoot || workspace || null;
+    if (effectiveWorkspace && !workspaceBaseline) {
+      workspaceBaseline = await captureWorkspaceBaseline(effectiveWorkspace);
+      patchJobState(stateDir, jobId, {
+        workspace_baseline: workspaceBaseline,
+      });
+    }
 
     const isApprovalResume = Boolean(resumeToolEnvelope && parkedConversationUrl);
     const sessionRoute = isApprovalResume
@@ -4789,6 +5005,9 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
       downloadArtifacts,
       downloadsDir: paths.downloadsDir,
       toolLoop: toolLoopConfig,
+      geminiPlus,
+      geminiTool,
+      geminiApps,
       profile,
       prompt: promptText,
       adapter,
@@ -4936,6 +5155,10 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         tool_hops: Array.isArray(outcome.toolHops) ? outcome.toolHops : [],
         redactions_count: Number(outcome.redactionsCount) || 0,
         tool_loop_state: outcome.toolLoopState || null,
+        workspace_baseline: workspaceBaseline,
+        gemini_plus: geminiPlus,
+        gemini_tool: geminiTool,
+        gemini_apps: geminiApps,
         resume_tool_envelope: null,
         model_active: outcome.modelActive || latestState.model_active || null,
         thinking_active: outcome.thinkingActive || latestState.thinking_active || null,
@@ -5207,6 +5430,26 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         });
       }
 
+      if (!markdown.trim() && provider === "gemini" && geminiTool === "image" && downloadedFiles.length > 0) {
+        markdown = `Generated ${downloadedFiles.length} image(s): ${downloadedFiles.map((d) => d.filename).join(", ")}`;
+        writeTextAtomic(paths.markdownPath, `${markdown}\n`);
+      }
+
+      // v2.4.0 Git Audit / Workspace Changes capture when workspace is configured
+      let workspaceChanges = null;
+      if (effectiveWorkspace) {
+        const latestForAudit = readJobState(stateDir, jobId) || latestState;
+        workspaceChanges = await computeWorkspaceChanges(
+          effectiveWorkspace,
+          workspaceBaseline || latestForAudit.workspace_baseline || null,
+          Array.isArray(latestForAudit.written_records) ? latestForAudit.written_records : []
+        );
+        appendEvent(paths.jobDir, "WORKSPACE_DIFF_CAPTURED", {
+          workspace: effectiveWorkspace,
+          ...workspaceChanges,
+        });
+      }
+
       const toolSummary = outcome.toolLoopSummary || (toolSession.enabled
         ? {
             schemaVersion: JOB_STATE_SCHEMA_VERSION,
@@ -5221,6 +5464,9 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         ...(toolSummary ? { schemaVersion: JOB_STATE_SCHEMA_VERSION } : {}),
         job_id: jobId,
         provider,
+        gemini_plus: geminiPlus,
+        gemini_tool: geminiTool,
+        gemini_apps: geminiApps,
         mode,
         model: state.model || null,
         model_active: modelActive,
@@ -5239,10 +5485,11 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         safety_mode: effectiveSafetyMode,
         session: sessionMeta,
         downloaded_files: downloadedFiles,
+        ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
         ...(toolSummary
           ? {
               tools: toolsMode,
-              workspace: toolSession.registry.wsRoot || workspace,
+              workspace: effectiveWorkspace,
               hop_count: Number(toolSummary.hopCount) || 0,
               tool_hops: Array.isArray(toolSummary.toolHops) ? toolSummary.toolHops : [],
               redactions_count: Number(toolSummary.redactionsCount) || 0,
@@ -5275,8 +5522,12 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         phase: "completed",
         driver_kind: resolvedDriverKind,
         safety_mode: effectiveSafetyMode,
+        gemini_plus: geminiPlus,
+        gemini_tool: geminiTool,
+        gemini_apps: geminiApps,
         session: sessionMeta,
         downloaded_files: downloadedFiles,
+        ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
         ...(toolSummary
           ? {
               hop_count: Number(toolSummary.hopCount) || 0,

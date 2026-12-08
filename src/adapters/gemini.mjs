@@ -46,6 +46,25 @@ export const GEMINI_ADAPTER = {
     medium: ["中", "深度适中", "medium"],
     high: ["高", "超级详尽", "high"],
   },
+  geminiToolMenuItems: {
+    canvas: { id: "gemini.tool.canvas", label: "Canvas", textRegex: "^\\s*Canvas\\b|\\bCanvas\\b" },
+    image: { id: "gemini.tool.image", label: "制作图片", textRegex: "制作图片|create\\s+image|imagen" },
+    video: { id: "gemini.tool.video", label: "制作视频", textRegex: "制作视频|create\\s+video|veo" },
+    music: { id: "gemini.tool.music", label: "制作音乐", textRegex: "制作音乐|create\\s+music|lyria" },
+  },
+  atMentionApps: {
+    skill: { id: "gemini.at.skill", label: "skill", textRegex: "\\bskill\\b" },
+    drive: { id: "gemini.at.drive", label: "Google Drive", textRegex: "google\\s*云端硬盘|google\\s*drive" },
+    docs: { id: "gemini.at.docs", label: "Google Docs", textRegex: "google\\s*docs|google\\s*文档" },
+    sheets: { id: "gemini.at.sheets", label: "Google Sheets", textRegex: "google\\s*sheets|google\\s*表格" },
+    gmail: { id: "gemini.at.gmail", label: "Gmail", textRegex: "\\bgmail\\b" },
+    calendar: { id: "gemini.at.calendar", label: "Google Calendar", textRegex: "google\\s*日历|google\\s*calendar" },
+    keep: { id: "gemini.at.keep", label: "Google Keep", textRegex: "google\\s*keep" },
+    tasks: { id: "gemini.at.tasks", label: "Google Tasks", textRegex: "google\\s*tasks" },
+    photos: { id: "gemini.at.photos", label: "Google Photos", textRegex: "google\\s*相册|google\\s*photos" },
+    notebook: { id: "gemini.at.notebook", label: "Gemini Notebook", textRegex: "gemini\\s*notebook|notebooklm" },
+    workspace: { id: "gemini.at.workspace", label: "Workspace", textRegex: "\\bworkspace\\b|google\\s*workspace" },
+  },
   loginUrlPatterns: [
     "accounts.google.com",
     "signin",
@@ -166,6 +185,49 @@ export const GEMINI_ADAPTER = {
     toolsMenuBtn: [
       { id: "gemini.tools.aria_zh_en", tier: 1, css: 'button[aria-label="上传和工具"], button[aria-label*="Tools" i], button[aria-label*="工具"], button[aria-label*="Add files" i]' },
       { id: "gemini.tools.mat_menu", tier: 2, css: 'toolbox-drawer button, .toolbox-drawer-button, button[aria-haspopup="menu"]' },
+    ],
+    geminiToolMenuItem: [
+      { id: "gemini.plus.tool_menu_item", tier: 1, css: '.cdk-overlay-pane gem-menu-item[role="menuitemcheckbox"], .cdk-overlay-pane gem-menu-item[role="menuitem"], .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"]' },
+      { id: "gemini.plus.tool_menu_btn", tier: 2, css: '.cdk-overlay-pane button, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container button' },
+    ],
+    geminiToolMenuItems: {
+      canvas: [
+        { id: "gemini.plus.canvas_item", tier: 1, css: '.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button', textRegex: "^\\s*Canvas\\b|\\bCanvas\\b" },
+      ],
+      image: [
+        { id: "gemini.plus.image_item", tier: 1, css: '.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button', textRegex: "制作图片|create\\s+image|imagen" },
+      ],
+      video: [
+        { id: "gemini.plus.video_item", tier: 1, css: '.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button', textRegex: "制作视频|create\\s+video|veo" },
+      ],
+      music: [
+        { id: "gemini.plus.music_item", tier: 1, css: '.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button', textRegex: "制作音乐|create\\s+music|lyria" },
+      ],
+    },
+    atMentionOption: [
+      { id: "gemini.at.overlay_option", tier: 1, css: '.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container button' },
+      { id: "gemini.at.listbox_fallback", tier: 2, css: '[role="listbox"] [role="option"], .mat-mdc-autocomplete-panel mat-option, .cdk-overlay-pane mat-option' },
+    ],
+    atMentionApps: {
+      skill: "skill",
+      drive: "Google 云端硬盘|Google Drive",
+      docs: "Google Docs|Google 文档",
+      sheets: "Google Sheets|Google 表格",
+      gmail: "Gmail",
+      calendar: "Google 日历|Google Calendar",
+      keep: "Google Keep",
+      tasks: "Google Tasks",
+      photos: "Google 相册|Google Photos",
+      notebook: "Gemini Notebook|NotebookLM",
+      workspace: "Workspace|Google Workspace",
+    },
+    canvasDownloadBtn: [
+      { id: "gemini.canvas.download_btn", tier: 1, css: 'immersive-panel button[aria-label*="下载"], immersive-panel button[aria-label*="Download" i], [data-test-id*="canvas"] button[aria-label*="下载"], [data-test-id*="canvas"] button[aria-label*="Download" i]' },
+      { id: "gemini.canvas.export_btn", tier: 2, css: 'immersive-panel button, [data-test-id*="canvas"] button', textRegex: "下载|导出|download|export" },
+    ],
+    generatedImageDownloadBtn: [
+      { id: "gemini.image.download_btn", tier: 1, css: 'generated-image button[aria-label*="下载"], generated-image button[aria-label*="Download" i], model-response button[aria-label*="下载完整尺寸"], model-response button[aria-label*="Download full size" i]' },
+      { id: "gemini.image.download_fallback", tier: 2, css: 'model-response button[aria-label*="下载图片"], model-response button[aria-label*="Download image" i], model-response a[download]' },
     ],
     deepResearchToggle: [
       { id: "gemini.dr.menu_item", tier: 1, css: 'gem-menu-item[role="menuitemcheckbox"], [role="menuitemcheckbox"], [role="menuitem"], button', textRegex: "deep\\s*research|深度研究" },

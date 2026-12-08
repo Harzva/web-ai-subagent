@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as lockStore from "./lock-store.mjs";
 import {
   MAX_FILE_BYTES,
@@ -481,11 +481,41 @@ function extractToolLoopMeta(stateObj, resultObj = null) {
     toolHops.reduce((acc, h) => acc + (Number(h?.redactions_count ?? h?.redactionsCount) || 0), 0);
   const redactionsCount = Number.isFinite(Number(rawRedactions)) ? Number(rawRedactions) : 0;
   const pendingApproval = stateObj?.pending_approval ?? stateObj?.pendingApproval ?? null;
+  const workspaceChanges =
+    resultObj?.workspace_changes ??
+    resultObj?.workspaceChanges ??
+    stateObj?.workspace_changes ??
+    stateObj?.workspaceChanges ??
+    null;
+  const geminiTool =
+    resultObj?.gemini_tool ??
+    resultObj?.geminiTool ??
+    stateObj?.gemini_tool ??
+    stateObj?.geminiTool ??
+    null;
+  const rawGeminiApps =
+    resultObj?.gemini_apps ??
+    resultObj?.geminiApps ??
+    stateObj?.gemini_apps ??
+    stateObj?.geminiApps ??
+    [];
+  const geminiApps = Array.isArray(rawGeminiApps) ? rawGeminiApps : [];
+  const geminiPlus = Boolean(
+    resultObj?.gemini_plus ??
+      resultObj?.geminiPlus ??
+      stateObj?.gemini_plus ??
+      stateObj?.geminiPlus ??
+      Boolean(geminiTool || geminiApps.length > 0)
+  );
   return {
     tool_hops: toolHops,
     hop_count: hopCount,
     redactions_count: redactionsCount,
     pending_approval: pendingApproval,
+    workspace_changes: workspaceChanges,
+    gemini_plus: geminiPlus,
+    gemini_tool: geminiTool,
+    gemini_apps: geminiApps,
   };
 }
 
@@ -501,9 +531,14 @@ const TOOL_PRESETS_CATALOG = [
     description: "开放受沙箱约束的只读工具（fs_list / fs_read / fs_grep、受控 skill_list / skill_read 及只读探测预设）。",
   },
   {
+    id: "write",
+    label: "受控读写 (write · 写入需审批)",
+    description: "在只读工作区工具基础上开放 fs_write / fs_patch；所有写入强制先生成 Unified Diff 并进入 WAITING_HUMAN 审批（绝不自动写入）。",
+  },
+  {
     id: "all",
     label: "全部受控 (all)",
-    description: "包含只读工具与用户 tool-bridge.json 中声明的扩展工具；任何 write/exec 调用强制进入 WAITING_HUMAN 人工审批门禁。",
+    description: "包含读写工具与用户 tool-bridge.json 中声明的扩展工具；任何 write/exec 调用强制进入 WAITING_HUMAN 人工审批门禁。",
   },
 ];
 
@@ -584,16 +619,56 @@ async function listToolsSafe({ toolsMode, workspace, allowSkills, skillDirs, too
   };
 }
 
-async function resolveApprovalSafe(stateDir, jobId, callId, { decision, actor = "workbench" } = {}) {
+function spawnDetachedResumeWorker(stateDir, jobId, currentState) {
+  const { debugDir } = getJobPaths(stateDir, jobId);
+  fs.mkdirSync(debugDir, { recursive: true });
+  const workerLogPath = path.join(debugDir, "worker.log");
+  const logFd = fs.openSync(workerLogPath, "a", 0o644);
+  try {
+    const workerArgs = [CLI_PATH, "run", "--job-id", jobId, "--state-dir", stateDir];
+    const child = spawn(process.execPath, workerArgs, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: {
+        ...process.env,
+        HOME: getRealHome(),
+        WEB_AI_SUBAGENT_STATE_DIR: stateDir,
+        WEB_AI_RESEARCH_STATE_DIR: stateDir,
+      },
+    });
+    child.unref();
+    const updatedState = {
+      ...(currentState && typeof currentState === "object" ? currentState : {}),
+      worker_pid: child.pid,
+      updated_at: new Date().toISOString(),
+    };
+    writeJobState(stateDir, jobId, updatedState);
+    return updatedState;
+  } finally {
+    fs.closeSync(logFd);
+  }
+}
+
+async function resolveApprovalSafe(stateDir, jobId, callId, { decision, actor = "workbench", resumeRunner } = {}) {
   const normDecision =
     decision === "yes" ? "approve" : decision === "no" ? "deny" : String(decision || "").trim().toLowerCase();
   if (!["approve", "deny", "abort"].includes(normDecision)) {
     throw new PreconditionError("INVALID_DECISION", `decision must be one of: approve, deny, abort (got "${decision || ""}")`);
   }
 
+  const effectiveResumeRunner =
+    typeof resumeRunner === "function"
+      ? resumeRunner
+      : async ({ stateDir: sd, jobId: jid, state: nextState }) =>
+          spawnDetachedResumeWorker(sd, jid, nextState);
+
   const mod = await loadApprovalsModule();
   if (mod && typeof mod.resolveJobApproval === "function") {
-    return mod.resolveJobApproval(stateDir, jobId, callId, { decision: normDecision, actor });
+    return mod.resolveJobApproval(stateDir, jobId, callId, {
+      decision: normDecision,
+      actor,
+      resumeRunner: effectiveResumeRunner,
+    });
   }
 
   // Minimal atomic CAS fallback only if src/tools/approvals.mjs is not yet present on disk
@@ -1025,6 +1100,23 @@ function appendToolsCliArgs(args, spec, rawBody = {}) {
   if (typeof toolConfig === "string" && toolConfig.trim()) {
     args.push("--tool-config", toolConfig.trim());
   }
+  const geminiTool = spec?.geminiTool ?? rawBody.gemini_tool ?? rawBody.geminiTool;
+  if (typeof geminiTool === "string" && geminiTool.trim()) {
+    args.push("--gemini-tool", geminiTool.trim().toLowerCase());
+  }
+  const rawGeminiApps = Array.isArray(spec?.geminiApps)
+    ? spec.geminiApps
+    : Array.isArray(rawBody.gemini_apps ?? rawBody.geminiApps)
+      ? (rawBody.gemini_apps ?? rawBody.geminiApps)
+      : typeof (rawBody.gemini_app ?? rawBody.geminiApp ?? rawBody.gemini_apps) === "string"
+        ? String(rawBody.gemini_app ?? rawBody.geminiApp ?? rawBody.gemini_apps)
+            .split(",")
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+        : [];
+  if (rawGeminiApps.length > 0) {
+    args.push("--gemini-app", rawGeminiApps.join(","));
+  }
 }
 
 async function buildDoctorPayload(stateDir) {
@@ -1226,6 +1318,7 @@ export function createWebServer({
   allowDirs = [],
   sessionToken,
   maxUploadBytes = MAX_FILE_BYTES,
+  resumeRunner,
 } = {}) {
   if (host && host !== "127.0.0.1") {
     throw new Error(`Refusing to bind web workbench to non-loopback host "${host}". Only 127.0.0.1 is allowed.`);
@@ -1865,6 +1958,16 @@ export function createWebServer({
             : typeof body.skill === "string" && body.skill.trim()
               ? [body.skill.trim()]
               : [];
+          const rawGeminiApps = Array.isArray(body.gemini_apps ?? body.geminiApps)
+            ? (body.gemini_apps ?? body.geminiApps)
+            : typeof (body.gemini_app ?? body.geminiApp ?? body.gemini_apps) === "string"
+              ? String(body.gemini_app ?? body.geminiApp ?? body.gemini_apps)
+                  .split(",")
+                  .map((s) => s.trim().toLowerCase())
+                  .filter(Boolean)
+              : [];
+          const rawGeminiTool = body.gemini_tool ?? body.geminiTool ?? null;
+          const rawProvider = String(body.provider || "gemini").trim().toLowerCase();
 
           spec = normalizeRunSpec(
             {
@@ -1879,7 +1982,9 @@ export function createWebServer({
               allowSkills: rawAllowSkills,
               maxToolHops: body.max_tool_hops ?? body.maxToolHops,
               toolConfig: body.tool_config ?? body.toolConfig,
-              provider: body.provider || "gemini",
+              geminiTool: typeof rawGeminiTool === "string" && rawGeminiTool.trim() ? rawGeminiTool.trim().toLowerCase() : null,
+              geminiApps: rawGeminiApps,
+              provider: rawProvider,
               files: combinedPaths,
               source: "workbench",
             },
@@ -1908,11 +2013,15 @@ export function createWebServer({
           throw err;
         }
 
+        const submitProviderArg =
+          spec.geminiPlus || String(body.provider || "").trim().toLowerCase() === "gemini-plus"
+            ? "gemini-plus"
+            : spec.provider;
         const args = [
           CLI_PATH,
           "submit",
           "--provider",
-          spec.provider,
+          submitProviderArg,
           "--prompt",
           prompt,
           "--state-dir",
@@ -2086,6 +2195,7 @@ export function createWebServer({
           const resultObj = await resolveApprovalSafe(resolvedStateDir, jobId, callId, {
             decision,
             actor: "workbench",
+            resumeRunner,
           });
           sendJson(res, 200, {
             ok: true,

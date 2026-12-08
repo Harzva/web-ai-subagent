@@ -16,7 +16,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,7 +69,7 @@ async function runStandaloneStdioMcpServer() {
     approvalsMod = null;
   }
 
-  let pkgVersion = "2.3.0";
+  let pkgVersion = "2.4.0";
   try {
     pkgVersion = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")).version || pkgVersion;
   } catch {
@@ -163,6 +163,14 @@ async function runStandaloneStdioMcpServer() {
       hop_count: Number(result?.hop_count ?? st.hop_count ?? toolHops.length) || 0,
       redactions_count: Number(result?.redactions_count ?? st.redactions_count ?? 0) || 0,
       pending_approval: pendingApproval,
+      workspace_changes: result?.workspace_changes ?? st.workspace_changes ?? null,
+      gemini_plus: Boolean(result?.gemini_plus ?? st.gemini_plus),
+      gemini_tool: result?.gemini_tool ?? st.gemini_tool ?? null,
+      gemini_apps: Array.isArray(result?.gemini_apps)
+        ? result.gemini_apps
+        : Array.isArray(st.gemini_apps)
+          ? st.gemini_apps
+          : [],
       markdown_preview: markdown.slice(0, 14000),
       markdown_path: paths.markdownPath,
       citations: citations.slice(0, 20),
@@ -212,6 +220,10 @@ async function runStandaloneStdioMcpServer() {
     if (Number.isInteger(spec.maxToolHops) && spec.tools && spec.tools !== "none") {
       args.push("--max-tool-hops", String(spec.maxToolHops));
     }
+    if (spec.geminiTool) args.push("--gemini-tool", spec.geminiTool);
+    if (Array.isArray(spec.geminiApps) && spec.geminiApps.length > 0) {
+      args.push("--gemini-app", spec.geminiApps.join(","));
+    }
     for (const fp of spec.filePaths || []) args.push("--file", fp);
     if (spec.timeoutSec) args.push("--timeout-sec", String(Math.round(spec.timeoutSec)));
     if (meta) args.push("--meta-json", JSON.stringify(meta));
@@ -253,18 +265,23 @@ async function runStandaloneStdioMcpServer() {
       inputSchema: {
         type: "object",
         properties: {
-          provider: { type: "string", enum: ["gemini", "chatgpt", "deepseek", "both", "all"], default: "both" },
+          provider: { type: "string", enum: ["gemini", "gemini-plus", "chatgpt", "deepseek", "both", "all"], default: "both" },
           prompt: { type: "string" },
           mode: { type: "string", enum: ["standard", "search", "task", "deep_research"], default: "search" },
           model: { type: "string", enum: ["hydrogen", "carbon", "neon", "auto"], default: "hydrogen" },
           thinking: { type: "string", enum: ["on", "low", "medium", "high", "off"] },
           local_bridge: { type: "string", enum: ["auto", "require", "off"] },
+          gemini_tool: { type: "string", enum: ["canvas", "image", "video", "music"], description: "Gemini Plus tool mode (Canvas, image/video/music generation)." },
+          gemini_apps: {
+            oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+            description: "Gemini Plus @app / @skill mentions (e.g. drive,docs,notebook,skill).",
+          },
           session: { type: "string", description: "Resume an existing session (session_id, conversation_id, URL, or job_id)." },
           continue_last: { type: "boolean", description: "Resume the most recent session for the chosen provider." },
           topic: { type: "string", description: "Topic key for grouping/resuming same-topic conversations." },
           route: { type: "string", enum: ["new", "auto"], default: "new", description: "Session routing policy (new or deterministic auto)." },
           download_artifacts: { type: "boolean", default: true, description: "Auto-download generated files/images to local job downloads/ directory." },
-          tools: { type: "string", description: "Opt-in local tool bridge mode: none (default), readonly, all, or CSV of tool names." },
+          tools: { type: "string", description: "Opt-in local tool bridge mode: none (default), readonly, write (Unified Diff approval + Git audit), all, or CSV of tool names." },
           workspace: { type: "string", description: "Explicit local project workspace directory (required when workspace tools are enabled)." },
           allow_skill: {
             oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
@@ -398,6 +415,30 @@ async function runStandaloneStdioMcpServer() {
         const res = await approvalsMod.resolveJobApproval(stateDir, jobId, callId, {
           decision,
           actor: "mcp",
+          resumeRunner: async ({ stateDir: sd, jobId: jid, state: st }) => {
+            const p = lockStore.getJobPaths(sd, jid);
+            fs.mkdirSync(p.debugDir, { recursive: true });
+            const logFd = fs.openSync(path.join(p.debugDir, "worker.log"), "a", 0o644);
+            try {
+              const child = spawn(process.execPath, [CLI_PATH, "run", "--job-id", jid, "--state-dir", sd], {
+                detached: true,
+                stdio: ["ignore", logFd, logFd],
+                env: {
+                  ...process.env,
+                  HOME: lockStore.getRealHome(),
+                  WEB_AI_SUBAGENT_STATE_DIR: sd,
+                  WEB_AI_RESEARCH_STATE_DIR: sd,
+                },
+              });
+              child.unref();
+              return lockStore.patchJobState(sd, jid, {
+                worker_pid: child.pid,
+                status: st?.status || "running",
+              });
+            } finally {
+              fs.closeSync(logFd);
+            }
+          },
         });
         const snap = buildJobSnapshot(stateDir, jobId);
         return makeToolResult(
@@ -418,12 +459,13 @@ async function runStandaloneStdioMcpServer() {
         const prompt = String(args.prompt || "").trim();
         if (!prompt) throw new PreconditionError("MISSING_PROMPT", "prompt is required");
         const providerChoice = String(args.provider || "both").trim().toLowerCase();
+        const isGeminiPlusAlias = providerChoice === "gemini-plus";
         const targets =
           providerChoice === "all"
             ? ["gemini", "chatgpt", "deepseek"]
             : providerChoice === "both"
               ? ["gemini", "chatgpt"]
-              : [providerChoice];
+              : [isGeminiPlusAlias ? "gemini" : providerChoice];
         const requestedMode = String(args.mode || "search").trim().toLowerCase();
         const files = Array.isArray(args.files) ? args.files : [];
         const batchId = `mcp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
@@ -436,6 +478,12 @@ async function runStandaloneStdioMcpServer() {
             ? args.allow_skill.split(",").map((s) => s.trim()).filter(Boolean)
             : [];
         const maxToolHops = Number.isInteger(args.max_tool_hops) ? args.max_tool_hops : 4;
+        const geminiTool = typeof args.gemini_tool === "string" && args.gemini_tool.trim() ? args.gemini_tool.trim().toLowerCase() : null;
+        const geminiApps = Array.isArray(args.gemini_apps)
+          ? args.gemini_apps.map((s) => String(s || "").trim().toLowerCase().replace(/^@/, "")).filter(Boolean)
+          : typeof args.gemini_apps === "string" && args.gemini_apps.trim()
+            ? args.gemini_apps.split(",").map((s) => s.trim().toLowerCase().replace(/^@/, "")).filter(Boolean)
+            : [];
         const results = [];
 
         for (const p of targets) {
@@ -452,6 +500,9 @@ async function runStandaloneStdioMcpServer() {
               model: isGem ? (args.model || "hydrogen") : undefined,
               thinking: isGem || isDs ? args.thinking : undefined,
               localBridge: isGem ? args.local_bridge : undefined,
+              geminiPlus: isGem && (isGeminiPlusAlias || Boolean(geminiTool) || geminiApps.length > 0),
+              geminiTool: isGem ? geminiTool : null,
+              geminiApps: isGem ? geminiApps : [],
               session: args.session,
               continueLast: Boolean(args.continue_last),
               topic: args.topic,
@@ -476,6 +527,7 @@ async function runStandaloneStdioMcpServer() {
               stateDir,
               {
                 ...spec,
+                provider: isGem && isGeminiPlusAlias ? "gemini-plus" : spec.provider,
                 driver: spec.driver || args.driver || "auto",
                 cdpUrl: spec.cdpUrl ?? args.cdp_url ?? null,
                 safety: spec.safety ?? args.safety ?? null,
@@ -489,6 +541,8 @@ async function runStandaloneStdioMcpServer() {
                 workspace: spec.workspace ?? workspace,
                 allowSkills: Array.isArray(spec.allowSkills) ? spec.allowSkills : allowSkills,
                 maxToolHops: Number.isInteger(spec.maxToolHops) ? spec.maxToolHops : maxToolHops,
+                geminiTool: isGem ? (spec.geminiTool ?? geminiTool) : null,
+                geminiApps: isGem ? (Array.isArray(spec.geminiApps) ? spec.geminiApps : geminiApps) : [],
               },
               prompt,
               { batch_id: batchId, via: "mcp_stdio" }

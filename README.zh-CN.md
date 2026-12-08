@@ -25,6 +25,7 @@
 | ChatAgent | 状态 | 核心能力 | 适配器 / 文档 |
 | :--- | :---: | :--- | :--- |
 | ✨ **Gemini** (`gemini.google.com`) | ✅ | 标准对话、联网搜索、Deep Research、任务模式 (`--task`)、思考等级 低/中/高、本机桥接检测、静默多文件上传、多轮续聊 | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
+| 🌟 **Gemini Plus** (`--provider gemini-plus`) | ✅ | 原生 `@关联应用` / `@skill`（`@Drive`/`@Docs`/`@Notebook`/`@Gmail`/`@skill`）、`Canvas` 与 `制作图片` 高清产出自动下载（`--gemini-tool` / `--gemini-app`） | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
 | 💬 **ChatGPT** (`chatgpt.com`) | ✅ | 标准对话、原生联网搜索、Deep Research、静默多文件上传、Code Interpreter 产出自动下载、多轮续聊 | [`src/adapters/chatgpt.mjs`](./src/adapters/chatgpt.mjs) |
 | 🧠 **DeepSeek** (`chat.deepseek.com`) | ✅ | 标准对话、深度思考 (`--thinking on/off`)、智能搜索 (`--search`)、静默文件上传、多轮续聊 | [`src/adapters/deepseek.mjs`](./src/adapters/deepseek.mjs) |
 | 🌙 **Kimi** (`kimi.com`) | 🚧 | 规划中 · 超长文档解析、Kimi Researcher 与 PPT/文档导出下载 *（欢迎 PR）* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
@@ -137,6 +138,7 @@ web-ai-subagent run \
 | 本地工具 / 桥接器 | 风险等级 | 状态 | 安全保障 | 文档 |
 | :--- | :---: | :---: | :--- | :--- |
 | 📂 **`fs_list` / `fs_read` / `fs_grep`** | `read` | ✅ | `realpathSync` 工作区围栏（硬拒绝 `/` 与 `$HOME`）、预读凭据黑名单（`.env*`/`.ssh/`/`*.pem`）、FIFO/二进制拦截、读后敏感脱敏与 `16 KiB` 上限 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| ✍️ **`fs_write` / `fs_patch` + Git 审计** | `write` | ✅ | 纯后端原子写改（仅 `--tools write` 开启，绝不在 `readonly`/`none` 暴露）；挂起前生成 Unified Diff、`__NEW_FILE__` 与 SHA-256 TOCTOU 防护及 `workspace_changes` Git 变更审计 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 🧩 **`skill_list` / `skill_read`** | `read` | ✅ | 默认零暴露；仅允许读取 `--allow-skill` 白名单内的 `SKILL.md` 与 `references/**` 并经脱敏器清洗 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 📄 **`skill_markitdown` / `skill_aihot`** | `read` | ✅ | 仅在宿主机实测探测可用时才暴露的内置只读预设；`shell: false`、最小清洗环境变量、禁止 URL | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | ⚙️ **自定义 `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | 仅从 `--tool-config` 或 `~/.config/web-ai-subagent/tool-bridge.json` 加载（绝不从 `--workspace` 自动加载）；缺省风险级别为 `exec` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
@@ -155,8 +157,21 @@ web-ai-subagent run \
   --stream-text \
   --prompt "检查 package.json 和 src/index.mjs 并说明模块导出结构。"
 
-# 审批、拒绝或中止 WAITING_HUMAN 挂起的非只读工具调用
+# 开启受控读写（挂起前输出 Unified Diff + WAITING_HUMAN 审批 + Git 变更审计）
+web-ai-subagent run \
+  --provider deepseek \
+  --tools write \
+  --workspace ./my-repo \
+  --max-tool-hops 4 \
+  --stream-text \
+  --prompt "检查 src/index.mjs 并提议一个干净的补丁。"
+
+# 审批、拒绝或中止 WAITING_HUMAN 挂起的写操作/工具调用（含 Unified Diff 与 TOCTOU 复核）
 web-ai-subagent approve <jobId> <callId> --yes|--no|--abort
+
+# Gemini Plus：Canvas / 制作图片自动下载 + @关联应用
+web-ai-subagent run --provider gemini-plus --gemini-tool image --prompt "绘制极简系统架构图" --json
+web-ai-subagent run --provider gemini-plus --gemini-app drive,docs,notebook --gemini-tool canvas --prompt "基于 Drive 文档起草 Q4 方案" --json
 ```
 
 ---
