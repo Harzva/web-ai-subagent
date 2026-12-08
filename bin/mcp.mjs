@@ -1,0 +1,497 @@
+#!/usr/bin/env node
+/**
+ * Portable zero-dependency MCP stdio entry point for `web-ai-subagent-mcp`.
+ *
+ * Strictly guarantees ZERO non-JSON-RPC bytes on stdout.
+ * - If an Antigravity MCP App plugin server is installed locally (via WEB_AI_MCP_SERVER
+ *   or ~/.gemini/config/plugins/web-ai-research/scripts/mcp-server.mjs), delegates to it
+ *   so interactive SEP-1865 UI resources (subagent-card.html / cockpit.html) are exposed.
+ * - Otherwise runs the built-in standalone JSON-RPC 2.0 stdio MCP server directly over
+ *   the local package engine (`../src/*` + `../bin/cli.mjs`).
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import readline from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PKG_ROOT = path.resolve(__dirname, "..");
+const CLI_PATH = path.resolve(__dirname, "./cli.mjs");
+
+function resolveDelegatedServerPath() {
+  const candidates = [
+    process.env.WEB_AI_MCP_SERVER ? path.resolve(process.env.WEB_AI_MCP_SERVER) : null,
+    path.join(os.homedir(), ".gemini", "config", "plugins", "web-ai-research", "scripts", "mcp-server.mjs"),
+    path.resolve(PKG_ROOT, "src", "mcp-server.mjs"),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore inaccessible candidate
+    }
+  }
+  return null;
+}
+
+async function runStandaloneStdioMcpServer() {
+  const lockStore = await import("../src/lock-store.mjs");
+  const { normalizeRunSpec, PreconditionError } = await import("../src/run-spec.mjs");
+  const { cleanExtractedMarkdown, mergeCitations } = await import("../src/clipboard-hook.mjs");
+  const { computeRunTelemetry, summarizeTelemetryLedger } = await import("../src/telemetry.mjs");
+
+  let safetyMod = null;
+  try {
+    safetyMod = await import("../src/safety/index.mjs");
+  } catch {
+    safetyMod = null;
+  }
+
+  let sessionsMod = null;
+  try {
+    sessionsMod = await import("../src/sessions/index.mjs");
+  } catch {
+    sessionsMod = null;
+  }
+
+  let pkgVersion = "2.2.0";
+  try {
+    pkgVersion = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")).version || pkgVersion;
+  } catch {
+    // keep fallback version
+  }
+
+  const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+  const BOOT_ID = crypto.randomUUID();
+  const JOB_ID_RE = /^[a-zA-Z0-9_-]{4,120}$/;
+
+  function getStateDir() {
+    const dir = lockStore.resolveStateDir(
+      process.env.WEB_AI_SUBAGENT_STATE_DIR || process.env.WEB_AI_RESEARCH_STATE_DIR
+    );
+    lockStore.ensureStateDirs(dir);
+    return dir;
+  }
+
+  function sendResponse(obj) {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  function makeToolResult(summaryText, structuredContent, isError = false) {
+    return {
+      content: [{ type: "text", text: summaryText }],
+      structuredContent,
+      ...(isError ? { isError: true } : {}),
+    };
+  }
+
+  function readEvents(eventsPath) {
+    if (!fs.existsSync(eventsPath)) return [];
+    try {
+      return fs
+        .readFileSync(eventsPath, "utf8")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  function buildJobSnapshot(stateDir, jobId) {
+    if (!JOB_ID_RE.test(jobId)) return null;
+    const st = lockStore.reapJobIfZombie(stateDir, jobId);
+    if (!st) return null;
+    const paths = lockStore.getJobPaths(stateDir, jobId);
+    const prompt = fs.existsSync(paths.promptPath) ? fs.readFileSync(paths.promptPath, "utf8").trim() : "";
+    const result = lockStore.readJsonSafe(paths.resultPath, null);
+    const events = readEvents(paths.eventsPath);
+    const rawMd =
+      result?.markdown ?? (fs.existsSync(paths.markdownPath) ? fs.readFileSync(paths.markdownPath, "utf8") : "");
+    const markdown = cleanExtractedMarkdown(rawMd);
+    const citations = mergeCitations(markdown, Array.isArray(result?.citations) ? result.citations : []);
+    const enrichedState = { ...st, elapsed_sec: lockStore.computeElapsedSec(st) };
+    const telemetry = computeRunTelemetry({
+      bootId: BOOT_ID,
+      state: enrichedState,
+      prompt,
+      markdown,
+      events,
+      citations,
+    });
+    const session = result?.session ?? st.session ?? null;
+    const downloadedFiles = Array.isArray(result?.downloaded_files)
+      ? result.downloaded_files
+      : Array.isArray(st.downloaded_files)
+        ? st.downloaded_files
+        : [];
+    return {
+      job_id: jobId,
+      state: enrichedState,
+      session,
+      downloaded_files: downloadedFiles,
+      markdown_preview: markdown.slice(0, 14000),
+      markdown_path: paths.markdownPath,
+      citations: citations.slice(0, 20),
+      cost_saved_est: telemetry.cost_saved_est,
+      saved_usd_est: telemetry.saved_usd_est,
+      telemetry,
+    };
+  }
+
+  function submitViaCli(stateDir, spec, prompt, meta) {
+    const args = [
+      CLI_PATH,
+      "submit",
+      "--provider",
+      spec.provider,
+      "--prompt",
+      prompt,
+      "--state-dir",
+      stateDir,
+      "--source",
+      "workbench",
+      "--json",
+    ];
+    if (spec.model) args.push("--model", spec.model);
+    if (spec.mode === "deep_research") args.push("--deep-research");
+    else if (spec.mode === "search") args.push("--search");
+    else if (spec.mode === "task") args.push("--task");
+    if (spec.thinking) args.push("--thinking", spec.thinking);
+    if (spec.localBridge) args.push("--local-bridge", spec.localBridge);
+    if (spec.onApproval) args.push("--on-approval", spec.onApproval);
+    if (spec.allowDegraded) args.push("--allow-degraded");
+    if (spec.driver) args.push("--driver", spec.driver);
+    if (spec.cdpUrl) args.push("--cdp-url", spec.cdpUrl);
+    if (spec.safety) args.push("--safety", spec.safety);
+    if (spec.acceptRisk) args.push("--accept-risk");
+    if (spec.headless) args.push("--headless");
+    if (spec.session) args.push("--session", spec.session);
+    if (spec.continueLast) args.push("--continue-last");
+    if (spec.topic) args.push("--topic", spec.topic);
+    if (spec.route && spec.route !== "new") args.push("--route", spec.route);
+    if (spec.downloadArtifacts === false) args.push("--no-download-artifacts");
+    for (const fp of spec.filePaths || []) args.push("--file", fp);
+    if (spec.timeoutSec) args.push("--timeout-sec", String(Math.round(spec.timeoutSec)));
+    if (meta) args.push("--meta-json", JSON.stringify(meta));
+
+    try {
+      const out = execFileSync(process.execPath, args, {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: lockStore.getRealHome(),
+          WEB_AI_SUBAGENT_STATE_DIR: stateDir,
+          WEB_AI_RESEARCH_STATE_DIR: stateDir,
+        },
+      });
+      return JSON.parse(out);
+    } catch (err) {
+      const s = String(err?.stdout || "").trim();
+      if (s) {
+        try {
+          return JSON.parse(s);
+        } catch {
+          // ignore parse error
+        }
+      }
+      return {
+        ok: false,
+        provider: spec.provider,
+        error: { code: "SUBMIT_ERROR", message: err?.message || String(err) },
+      };
+    }
+  }
+
+  const TOOLS_SPEC = [
+    {
+      name: "web_ai_dispatch",
+      title: "Dispatch Web AI Subagent",
+      description:
+        "Dispatch logged-in Web Gemini, ChatGPT, and/or DeepSeek as zero-API-cost local AI subagents (Ego Lite default or Chrome/Edge CDP) with conversation resume/auto-routing, artifact downloads, Safe/Turbo guardrails, and USD savings telemetry.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          provider: { type: "string", enum: ["gemini", "chatgpt", "deepseek", "both", "all"], default: "both" },
+          prompt: { type: "string" },
+          mode: { type: "string", enum: ["standard", "search", "task", "deep_research"], default: "search" },
+          model: { type: "string", enum: ["hydrogen", "carbon", "neon", "auto"], default: "hydrogen" },
+          thinking: { type: "string", enum: ["on", "low", "medium", "high", "off"] },
+          local_bridge: { type: "string", enum: ["auto", "require", "off"] },
+          session: { type: "string", description: "Resume an existing session (session_id, conversation_id, URL, or job_id)." },
+          continue_last: { type: "boolean", description: "Resume the most recent session for the chosen provider." },
+          topic: { type: "string", description: "Topic key for grouping/resuming same-topic conversations." },
+          route: { type: "string", enum: ["new", "auto"], default: "new", description: "Session routing policy (new or deterministic auto)." },
+          download_artifacts: { type: "boolean", default: true, description: "Auto-download generated files/images to local job downloads/ directory." },
+          driver: { type: "string", enum: ["auto", "ego", "cdp"] },
+          cdp_url: { type: "string" },
+          safety: { type: "string", enum: ["safe", "turbo"] },
+          accept_risk: { type: "boolean" },
+          files: { type: "array", items: { type: "string" } },
+          wait: { type: "boolean", default: false },
+          timeout_sec: { type: "integer" },
+        },
+        required: ["prompt"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "web_ai_status",
+      title: "Web AI Subagent Status",
+      description:
+        "Inspect status, session metadata, downloaded local file paths, Markdown preview, telemetry, and estimated API USD savings for one or more jobs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          job_ids: { type: "array", items: { type: "string" } },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "web_ai_sessions",
+      title: "List or Inspect Web AI Sessions",
+      description:
+        "Read-only lookup of local conversation sessions across Gemini, ChatGPT, and DeepSeek (filter by provider/topic or inspect a single ref).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          provider: { type: "string", enum: ["gemini", "chatgpt", "deepseek"] },
+          topic: { type: "string" },
+          ref: { type: "string", description: "Optional session_id, conversation_id, conversation_url, or job_id to inspect." },
+          limit: { type: "integer", default: 25 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "web_ai_safety",
+      title: "Web AI Subagent Safety Policy",
+      description: "Inspect current Safe/Turbo guardrail status, hourly/daily quota usage, and remaining Turbo lease TTL.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  async function handleToolCall(name, args = {}) {
+    const stateDir = getStateDir();
+    const safetySnapshot = safetyMod ? safetyMod.getSafetyStatusSnapshot(stateDir) : null;
+
+    if (name === "web_ai_safety") {
+      return makeToolResult(
+        safetySnapshot ? `Safety mode: ${safetySnapshot.mode}` : "Safety module unavailable.",
+        { ok: Boolean(safetySnapshot), safety: safetySnapshot }
+      );
+    }
+
+    if (name === "web_ai_sessions") {
+      if (!sessionsMod) {
+        return makeToolResult("Sessions module unavailable.", { ok: false, error: "SESSIONS_MODULE_UNAVAILABLE" }, true);
+      }
+      if (typeof args.ref === "string" && args.ref.trim()) {
+        const session = sessionsMod.getSession(stateDir, args.ref.trim());
+        if (!session) {
+          return makeToolResult(`Session not found: ${args.ref}`, { ok: false, error: "SESSION_NOT_FOUND" }, true);
+        }
+        return makeToolResult(
+          `Session ${session.session_id} (${session.provider}): ${session.title || session.conversation_url || ""}`,
+          { ok: true, session }
+        );
+      }
+      const sessions = sessionsMod.listSessions(stateDir, {
+        provider: typeof args.provider === "string" ? args.provider : undefined,
+        topic: typeof args.topic === "string" ? args.topic : undefined,
+        limit: Number(args.limit) > 0 ? Number(args.limit) : 25,
+      });
+      return makeToolResult(
+        `Found ${sessions.length} saved conversation session(s).`,
+        { ok: true, count: sessions.length, sessions }
+      );
+    }
+
+    if (name === "web_ai_dispatch") {
+      try {
+        const prompt = String(args.prompt || "").trim();
+        if (!prompt) throw new PreconditionError("MISSING_PROMPT", "prompt is required");
+        const providerChoice = String(args.provider || "both").trim().toLowerCase();
+        const targets =
+          providerChoice === "all"
+            ? ["gemini", "chatgpt", "deepseek"]
+            : providerChoice === "both"
+              ? ["gemini", "chatgpt"]
+              : [providerChoice];
+        const requestedMode = String(args.mode || "search").trim().toLowerCase();
+        const files = Array.isArray(args.files) ? args.files : [];
+        const batchId = `mcp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+        const downloadArtifacts = args.download_artifacts !== false;
+        const results = [];
+
+        for (const p of targets) {
+          const isGem = p === "gemini";
+          const isDs = p === "deepseek";
+          let modeForP = requestedMode;
+          if (!isGem && modeForP === "task") modeForP = "standard";
+          if (isDs && modeForP === "deep_research") modeForP = "search";
+
+          const spec = normalizeRunSpec(
+            {
+              provider: p,
+              mode: modeForP,
+              model: isGem ? (args.model || "hydrogen") : undefined,
+              thinking: isGem || isDs ? args.thinking : undefined,
+              localBridge: isGem ? args.local_bridge : undefined,
+              session: args.session,
+              continueLast: Boolean(args.continue_last),
+              topic: args.topic,
+              route: args.route || "new",
+              downloadArtifacts,
+              driver: args.driver,
+              cdpUrl: args.cdp_url,
+              safety: args.safety,
+              acceptRisk: Boolean(args.accept_risk),
+              files,
+              timeoutSec: args.timeout_sec,
+              source: "workbench",
+            },
+            { stateDir, enforceAllowedRoots: true }
+          );
+          results.push(
+            submitViaCli(
+              stateDir,
+              {
+                ...spec,
+                driver: spec.driver || args.driver || "auto",
+                cdpUrl: spec.cdpUrl ?? args.cdp_url ?? null,
+                safety: spec.safety ?? args.safety ?? null,
+                acceptRisk: Boolean(spec.acceptRisk ?? args.accept_risk),
+                session: spec.session ?? args.session ?? null,
+                continueLast: Boolean(spec.continueLast ?? args.continue_last),
+                topic: spec.topic ?? args.topic ?? null,
+                route: spec.route || args.route || "new",
+                downloadArtifacts: spec.downloadArtifacts !== undefined ? spec.downloadArtifacts : downloadArtifacts,
+              },
+              prompt,
+              { batch_id: batchId, via: "mcp_stdio" }
+            )
+          );
+        }
+
+        const jobIds = results.map((r) => r?.job_id).filter(Boolean);
+        if (args.wait === true && jobIds.length > 0) {
+          const deadline = Date.now() + Math.min(300, Math.max(30, Number(args.timeout_sec) || 180)) * 1000;
+          while (Date.now() < deadline) {
+            const cur = jobIds.map((id) => lockStore.reapJobIfZombie(stateDir, id));
+            if (cur.every((s) => !s || lockStore.TERMINAL_STATUSES.has(s.status))) break;
+            await new Promise((r) => setTimeout(r, 800));
+          }
+        }
+        const snaps = jobIds.map((id) => buildJobSnapshot(stateDir, id)).filter(Boolean);
+        const totalSaved = Number(snaps.reduce((acc, s) => acc + (Number(s.saved_usd_est) || 0), 0).toFixed(4));
+        const downloadedFiles = snaps.flatMap((s) =>
+          (s.downloaded_files || []).map((f) => ({ job_id: s.job_id, provider: s.state.provider, ...f }))
+        );
+        return makeToolResult(
+          `Dispatched batch ${batchId}: ${snaps.map((s) => `${s.state.provider}(${s.job_id})=${s.state.status}`).join(" | ")} (saved ~$${totalSaved.toFixed(4)} est., downloads=${downloadedFiles.length})`,
+          {
+            kind: "subagent_run",
+            batch_id: batchId,
+            job_ids: jobIds,
+            jobs: snaps,
+            downloaded_files: downloadedFiles,
+            saved_usd_est: totalSaved,
+            safety: safetySnapshot,
+          }
+        );
+      } catch (err) {
+        return makeToolResult(
+          `Dispatch failed (${err?.code || "ERROR"}): ${err?.message || String(err)}`,
+          { kind: "error", code: err?.code || "ERROR", message: err?.message || String(err) },
+          true
+        );
+      }
+    }
+
+    if (name === "web_ai_status") {
+      let ids = Array.isArray(args.job_ids) ? args.job_ids.filter((id) => JOB_ID_RE.test(id)) : [];
+      if (ids.length === 0) ids = lockStore.listJobs(stateDir, 2).map((j) => j.job_id);
+      const snaps = ids.map((id) => buildJobSnapshot(stateDir, id)).filter(Boolean);
+      const stats = summarizeTelemetryLedger(stateDir, { scope: "all_time" });
+      return makeToolResult(
+        snaps.map((s) => `${s.state.provider}(${s.job_id}): ${s.state.status}`).join(" | ") || "No jobs found.",
+        {
+          kind: "subagent_run",
+          job_ids: ids,
+          jobs: snaps,
+          stats,
+          safety: safetySnapshot,
+        }
+      );
+    }
+
+    return makeToolResult(`Unknown tool: ${name}`, { ok: false, error: "UNKNOWN_TOOL" }, true);
+  }
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", async (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object" || msg.id === undefined || msg.id === null) return;
+    const { id, method, params } = msg;
+    try {
+      if (method === "initialize") {
+        sendResponse({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: params?.protocolVersion || DEFAULT_PROTOCOL_VERSION,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "web-ai-subagent", version: pkgVersion },
+          },
+        });
+      } else if (method === "ping") {
+        sendResponse({ jsonrpc: "2.0", id, result: {} });
+      } else if (method === "tools/list") {
+        sendResponse({ jsonrpc: "2.0", id, result: { tools: TOOLS_SPEC } });
+      } else if (method === "tools/call") {
+        const res = await handleToolCall(String(params?.name || ""), params?.arguments || {});
+        sendResponse({ jsonrpc: "2.0", id, result: res });
+      } else {
+        sendResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
+      }
+    } catch (err) {
+      sendResponse({ jsonrpc: "2.0", id, error: { code: -32603, message: err?.message || String(err) } });
+    }
+  });
+}
+
+const delegated = resolveDelegatedServerPath();
+if (delegated) {
+  await import(pathToFileURL(delegated).href);
+} else {
+  await runStandaloneStdioMcpServer();
+}

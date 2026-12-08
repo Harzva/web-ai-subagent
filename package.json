@@ -1,0 +1,75 @@
+{
+  "name": "web-ai-subagent",
+  "version": "2.2.0",
+  "description": "Use your logged-in Gemini, ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents (Ego Lite default + Chrome/Edge CDP, session resume/auto-routing, artifact downloads, Safe/Turbo guardrails, DevSpace telemetry & USD savings).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Harzva",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Harzva/web-ai-subagent.git"
+  },
+  "homepage": "https://github.com/Harzva/web-ai-subagent#readme",
+  "bugs": {
+    "url": "https://github.com/Harzva/web-ai-subagent/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {},
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./telemetry": "./src/telemetry.mjs",
+    "./run-spec": "./src/run-spec.mjs",
+    "./server": "./src/web-server.mjs",
+    "./lock-store": "./src/lock-store.mjs",
+    "./paths": "./src/config/paths.mjs",
+    "./safety": "./src/safety/index.mjs",
+    "./drivers": "./src/drivers/resolver.mjs",
+    "./sessions": "./src/sessions/index.mjs",
+    "./artifacts": "./src/artifacts/index.mjs",
+    "./adapters": "./src/adapters/index.mjs",
+    "./adapters/contract": "./src/adapters/contract.mjs"
+  },
+  "bin": {
+    "web-ai-subagent": "./bin/cli.mjs",
+    "web-ai-research": "./bin/cli.mjs",
+    "web-ai-subagent-mcp": "./bin/mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "scripts/",
+    "docs/",
+    "README.md",
+    "README.zh-CN.md",
+    "SKILL.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "verify:pack": "node scripts/verify-clean-pack.mjs",
+    "ui": "node bin/cli.mjs ui --port 3858",
+    "doctor": "node bin/cli.mjs doctor --json"
+  },
+  "keywords": [
+    "ai",
+    "subagent",
+    "mcp",
+    "mcp-app",
+    "agent-skill",
+    "gemini",
+    "chatgpt",
+    "deepseek",
+    "browser-automation",
+    "cdp",
+    "ego-lite",
+    "cli",
+    "zero-dependency"
+  ]
+}

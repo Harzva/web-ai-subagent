@@ -1,0 +1,2166 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawn } from "node:child_process";
+import * as lockStore from "../src/lock-store.mjs";
+import {
+  VALID_PROVIDERS,
+  TERMINAL_STATUSES,
+  ACTIVE_STATUSES,
+  getRealHome,
+  resolveStateDir,
+  ensureStateDirs,
+  generateJobId,
+  getJobPaths,
+  writeJobState,
+  writeTextAtomic,
+  readJsonSafe,
+  appendEvent,
+  reapJobIfZombie,
+  lookupIdempotentJob,
+  saveIdempotency,
+  getCircuitBreaker,
+  resetCircuitBreaker,
+  inspectLocks,
+  releaseProviderLock,
+  listJobs,
+  computeElapsedSec,
+} from "../src/lock-store.mjs";
+import {
+  EXIT_CODES,
+  PreconditionError,
+  normalizeRunSpec,
+  getDefaultAllowedRoots,
+} from "../src/run-spec.mjs";
+import {
+  VALID_DRIVER_KINDS,
+  DRIVER_ERROR_CODES,
+  normalizeDriverOptions,
+} from "../src/drivers/types.mjs";
+import {
+  VALID_SAFETY_MODES,
+  SAFETY_ERROR_CODES,
+  TURBO_RISK_ACKNOWLEDGEMENT_TEXT,
+} from "../src/safety/types.mjs";
+import {
+  computeRunTelemetry,
+  summarizeTelemetryLedger,
+} from "../src/telemetry.mjs";
+import {
+  resolveEgoBrowserBin,
+  resolveHandoffAlertBin,
+  runResearchJob,
+} from "../src/ego-runner.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PKG_PATH = path.resolve(__dirname, "../package.json");
+
+const BOOLEAN_FLAGS = new Set([
+  "deep-research",
+  "search",
+  "task",
+  "allow-degraded",
+  "accept-risk",
+  "headless",
+  "continue-last",
+  "no-download-artifacts",
+  "all",
+  "clean",
+  "json",
+  "stream",
+  "stream-text",
+  "help",
+  "version",
+  "no-spawn",
+  "wechat-alert",
+]);
+
+const REPEATABLE_FLAGS = new Set(["file", "allow-dir"]);
+const VALID_ROUTE_MODES = new Set(["new", "auto"]);
+
+function readPackageMeta() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
+    return {
+      name: raw.name || "web-ai-subagent",
+      version: raw.version || "2.2.0",
+    };
+  } catch {
+    return { name: "web-ai-subagent", version: "2.2.0" };
+  }
+}
+
+function formatUsdEst(usd) {
+  const n = Number(usd);
+  if (!Number.isFinite(n) || n <= 0) return "~$0.00 est.";
+  if (n < 0.01) return `~$${n.toFixed(4)} est.`;
+  return `~$${n.toFixed(2)} est.`;
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function printJson(obj) {
+  process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
+}
+
+function fail(code, message, extra = {}, exitCode = EXIT_CODES.RUNTIME_ERROR) {
+  printJson({
+    ok: false,
+    error: { code, message },
+    ...extra,
+  });
+  process.exit(exitCode);
+}
+
+function failPrecondition(err) {
+  printJson({
+    ok: false,
+    error: {
+      code: err?.code || "ERR_UNSUPPORTED_CAPABILITY",
+      message: err?.message || String(err),
+      category: "PRECONDITION_ERROR",
+    },
+  });
+  process.exit(EXIT_CODES.PRECONDITION_ERROR);
+}
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {
+    file: [],
+    "allow-dir": [],
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq !== -1) {
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        if (REPEATABLE_FLAGS.has(key)) {
+          if (!Array.isArray(flags[key])) flags[key] = [];
+          flags[key].push(val);
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = val !== "false" && val !== "0";
+        } else {
+          flags[key] = val;
+        }
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+        } else if (REPEATABLE_FLAGS.has(key)) {
+          if (!Array.isArray(flags[key])) flags[key] = [];
+          if (next !== undefined && !next.startsWith("--")) {
+            flags[key].push(next);
+            i += 1;
+          } else if (key === "file") {
+            flags[key].push("");
+          }
+        } else if (next !== undefined && !next.startsWith("--")) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (arg === "-h") {
+      flags.help = true;
+    } else if (arg === "-v") {
+      flags.version = true;
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { command: positionals[0] || "help", positionals: positionals.slice(1), flags };
+}
+
+function printHelp() {
+  const pkg = readPackageMeta();
+  const help = `${pkg.name} v${pkg.version} — Use logged-in Gemini, ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents
+(CLI aliases: web-ai-subagent | web-ai-research | MCP: web-ai-subagent-mcp)
+
+Usage:
+  web-ai-subagent submit --provider <gemini|chatgpt|deepseek> [--model <name>]
+                         [--task | --deep-research | --search]
+                         [--thinking <on|low|medium|high|off>]
+                         [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
+                         [--no-download-artifacts]
+                         [--driver <auto|ego|cdp>] [--cdp-url <url>] [--headless]
+                         [--safety <safe|turbo>] [--accept-risk]
+                         [--file <path>]... [--allow-dir <dir>]...
+                         [--local-bridge <auto|require|off>]
+                         [--on-approval <park|abort>] [--allow-degraded]
+                         (--prompt <text> | --prompt-file <path>)
+                         [--idempotency-key <key>] [--timeout-sec <n>] [--meta-json <json>]
+                         [--state-dir <dir>] [--json]
+
+  web-ai-subagent run --job-id <id> [--stream | --stream-text] [--state-dir <dir>] [--json]
+  web-ai-subagent run --provider <gemini|chatgpt|deepseek> [--model <name>]
+                      [--task | --deep-research | --search]
+                      [--thinking <on|low|medium|high|off>]
+                      [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
+                      [--no-download-artifacts]
+                      [--driver <auto|ego|cdp>] [--cdp-url <url>] [--headless]
+                      [--safety <safe|turbo>] [--accept-risk]
+                      [--file <path>]... [--allow-dir <dir>]...
+                      [--local-bridge <auto|require|off>]
+                      [--on-approval <park|abort>] [--allow-degraded]
+                      (--prompt <text> | --prompt-file <path>)
+                      [--idempotency-key <key>] [--timeout-sec <n>] [--meta-json <json>]
+                      [--stream | --stream-text] [--state-dir <dir>] [--json]
+
+  web-ai-subagent compare [--providers <gemini,chatgpt,deepseek> | --all]
+                          [--model <geminiModel>] [--thinking <on|low|medium|high|off>]
+                          [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
+                          [--no-download-artifacts]
+                          [--driver <auto|ego|cdp>] [--cdp-url <url>] [--headless]
+                          [--safety <safe|turbo>] [--accept-risk]
+                          [--search | --deep-research] [--file <path>]... [--allow-dir <dir>]...
+                          (--prompt <text> | --prompt-file <path>)
+                          [--timeout-sec <n>] [--meta-json <json>]
+                          [--state-dir <dir>] [--json]
+
+  web-ai-subagent sessions list [--provider <p>] [--topic <key>] [--limit 30] [--state-dir <dir>] [--json]
+  web-ai-subagent sessions show <ref> [--state-dir <dir>] [--json]
+  web-ai-subagent sessions delete <ref> [--state-dir <dir>] [--json]
+
+  web-ai-subagent adapters list [--adapters-dir <dir>] [--json]
+  web-ai-subagent adapters validate [filePath] [--json]
+
+  web-ai-subagent safety status [--state-dir <dir>] [--json]
+  web-ai-subagent safety set <safe|turbo> [--accept-risk] [--ttl-min <n>] [--state-dir <dir>] [--json]
+
+  web-ai-subagent ui [--port 3858] [--host 127.0.0.1] [--allow-dir <dir>]... [--state-dir <dir>]
+  web-ai-subagent serve [--port 3858] [--host 127.0.0.1] [--allow-dir <dir>]... [--state-dir <dir>]
+
+  web-ai-subagent watch <jobId> [--stream-text] [--state-dir <dir>]
+  web-ai-subagent status <jobId> [--state-dir <dir>] [--json]
+  web-ai-subagent result <jobId> [--state-dir <dir>] [--json]
+  web-ai-subagent list [--limit 20] [--provider <gemini|chatgpt|deepseek>] [--status <s>] [--state-dir <dir>] [--json]
+  web-ai-subagent stats [--state-dir <dir>] [--json]
+  web-ai-subagent resume --provider <gemini|chatgpt|deepseek> [--state-dir <dir>] [--json]
+  web-ai-subagent doctor [--clean] [--allow-dir <dir>]... [--state-dir <dir>] [--json]
+  web-ai-subagent --version | -v
+
+Sessions, Downloads, Drivers & Safety:
+  --session <ref>          Resume an existing conversation (session_id, conversation_id, URL, or job_id).
+  --continue-last          Resume the most recent conversation for the chosen provider.
+  --topic <key>            Pin/group conversation by topic key; auto-resumes matching (provider, topic).
+  --route new|auto         Default "new". "auto" deterministically routes by CJK/Latin summary overlap.
+  --no-download-artifacts  Disable auto-downloading generated files/images to jobs/<jobId>/downloads/.
+  --driver auto|ego|cdp    Default "auto": probes Ego Lite first, falls back to Chrome/Edge CDP (127.0.0.1:9222).
+  --safety safe|turbo      Default "safe": 30-45s cooldown, 12/h, 50/24h, headless forbidden.
+                           "turbo" requires --accept-risk (0s cooldown, 60/h, 250/24h, 30m auto-revert).
+
+Exit Codes:
+  0  Completed / OK
+  1  Runtime error (browser/DOM/timeout/worker failure)
+  2  Precondition error (invalid flags, safety cooldown/quota, session mismatch, disallowed file, bridge unpaired)
+
+Environment:
+  WEB_AI_SUBAGENT_STATE_DIR  Override state directory (alias: WEB_AI_RESEARCH_STATE_DIR; default: $XDG_STATE_HOME/web-ai-subagent)
+  WEB_AI_DRIVER              Default driver override (auto | ego | cdp)
+  WEB_AI_CDP_URL             Default Chrome/Edge CDP endpoint (default: http://127.0.0.1:9222)
+  WEB_AI_AUTO_CDP            Set to 0 to disable automatic CDP fallback when driver=auto
+  WEB_AI_ADAPTERS_DIR        Optional directory of external ChatAgent adapter (*.mjs) files
+  WAR_ALLOWED_ROOTS          Colon-separated extra allowed file roots for local file attachment
+  WAR_PRICING_OVERRIDES_JSON Optional JSON overrides for API USD savings estimation rates
+`;
+  process.stdout.write(help);
+}
+
+function resolvePromptFromFlags(flags) {
+  if (typeof flags.prompt === "string" && flags.prompt.trim()) {
+    return flags.prompt.trim();
+  }
+  if (typeof flags["prompt-file"] === "string" && flags["prompt-file"].trim()) {
+    const p = path.resolve(flags["prompt-file"]);
+    if (!fs.existsSync(p)) {
+      throw new PreconditionError("PROMPT_FILE_NOT_FOUND", `Prompt file not found: ${p}`);
+    }
+    const content = fs.readFileSync(p, "utf8").trim();
+    if (!content) {
+      throw new PreconditionError("EMPTY_PROMPT", `Prompt file is empty: ${p}`);
+    }
+    return content;
+  }
+  throw new PreconditionError("MISSING_PROMPT", "Provide --prompt <text> or --prompt-file <path>");
+}
+
+function parseMetaJson(raw) {
+  if (!raw || raw === true) return null;
+  try {
+    return JSON.parse(String(raw));
+  } catch (err) {
+    throw new PreconditionError("INVALID_META_JSON", `Failed to parse --meta-json: ${err.message}`);
+  }
+}
+
+function getKnownProvidersSet() {
+  return new Set([...VALID_PROVIDERS, "deepseek"]);
+}
+
+function validateProvider(provider) {
+  const known = getKnownProvidersSet();
+  if (!provider || !known.has(provider)) {
+    throw new PreconditionError(
+      "INVALID_PROVIDER",
+      `Invalid or missing --provider "${provider || ""}". Expected "gemini", "chatgpt", or "deepseek".`
+    );
+  }
+  return provider;
+}
+
+function validateDriverSafetyAndSessionFlags(flags) {
+  const rawDriver = flags.driver === true ? "" : flags.driver;
+  const rawCdpUrl = flags["cdp-url"] === true ? "" : flags["cdp-url"];
+  const normalizedDriver = normalizeDriverOptions({
+    driver: rawDriver,
+    cdpUrl: rawCdpUrl,
+    headless: Boolean(flags.headless),
+  });
+  if (!VALID_DRIVER_KINDS.has(normalizedDriver.driver)) {
+    throw new PreconditionError(
+      DRIVER_ERROR_CODES.INVALID_DRIVER,
+      `Invalid --driver "${normalizedDriver.driver}". Expected "auto", "ego", or "cdp".`
+    );
+  }
+  if (normalizedDriver.cdpUrl) {
+    try {
+      const u = new URL(normalizedDriver.cdpUrl);
+      if (!["http:", "https:", "ws:", "wss:"].includes(u.protocol)) {
+        throw new Error("unsupported protocol");
+      }
+    } catch {
+      throw new PreconditionError(
+        DRIVER_ERROR_CODES.INVALID_CDP_URL,
+        `Invalid --cdp-url "${normalizedDriver.cdpUrl}". Expected http(s):// or ws(s):// URL.`
+      );
+    }
+  }
+
+  let safety = null;
+  if (flags.safety !== undefined && flags.safety !== null && flags.safety !== false) {
+    const val = flags.safety === true ? "" : String(flags.safety).trim().toLowerCase();
+    if (!VALID_SAFETY_MODES.has(val)) {
+      throw new PreconditionError(
+        SAFETY_ERROR_CODES.INVALID_SAFETY_MODE,
+        `Invalid --safety "${val}". Expected "safe" or "turbo".`
+      );
+    }
+    safety = val;
+  }
+
+  const acceptRisk = Boolean(flags["accept-risk"]);
+  if (safety === "turbo" && !acceptRisk) {
+    throw new PreconditionError(
+      SAFETY_ERROR_CODES.TURBO_RISK_ACK_REQUIRED,
+      `${TURBO_RISK_ACKNOWLEDGEMENT_TEXT} Pass --accept-risk to confirm.`
+    );
+  }
+
+  let route = "new";
+  if (flags.route !== undefined && flags.route !== null && flags.route !== false) {
+    const r = flags.route === true ? "" : String(flags.route).trim().toLowerCase();
+    if (!VALID_ROUTE_MODES.has(r)) {
+      throw new PreconditionError(
+        "INVALID_ROUTE_MODE",
+        `Invalid --route "${r}". Expected "new" or "auto".`
+      );
+    }
+    route = r;
+  }
+
+  const session = typeof flags.session === "string" && flags.session.trim() ? flags.session.trim() : null;
+  const continueLast = Boolean(flags["continue-last"]);
+  const topic = typeof flags.topic === "string" && flags.topic.trim() ? flags.topic.trim() : null;
+  const downloadArtifacts = flags["no-download-artifacts"]
+    ? false
+    : flags["download-artifacts"] === "false" || flags["download-artifacts"] === "0"
+      ? false
+      : true;
+
+  return {
+    driver: normalizedDriver.driver,
+    cdpUrl: normalizedDriver.cdpUrl,
+    headless: normalizedDriver.allowHeadless,
+    safety,
+    acceptRisk,
+    session,
+    continueLast,
+    topic,
+    route,
+    downloadArtifacts,
+  };
+}
+
+function buildValidatedSpec(stateDir, flags) {
+  const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
+  const allowedRoots = getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs });
+  const extra = validateDriverSafetyAndSessionFlags(flags);
+
+  const spec = normalizeRunSpec(
+    {
+      provider: flags.provider,
+      deepResearch: Boolean(flags["deep-research"]),
+      task: Boolean(flags.task),
+      search: Boolean(flags.search),
+      mode: typeof flags.mode === "string" ? flags.mode : undefined,
+      model: typeof flags.model === "string" ? flags.model : undefined,
+      thinking: flags.thinking === true ? "" : flags.thinking,
+      localBridge: flags["local-bridge"] === true ? "" : flags["local-bridge"],
+      onApproval: flags["on-approval"] === true ? "" : flags["on-approval"],
+      allowDegraded: Boolean(flags["allow-degraded"]),
+      driver: extra.driver,
+      cdpUrl: extra.cdpUrl,
+      safety: extra.safety,
+      acceptRisk: extra.acceptRisk,
+      headless: extra.headless,
+      session: extra.session,
+      continueLast: extra.continueLast,
+      topic: extra.topic,
+      route: extra.route,
+      downloadArtifacts: extra.downloadArtifacts,
+      files: Array.isArray(flags.file) ? flags.file : [],
+      timeoutSec: flags["timeout-sec"],
+      source: typeof flags.source === "string" ? flags.source : "cli",
+    },
+    {
+      stateDir,
+      isTTY: Boolean(process.stdout.isTTY && process.stdin.isTTY),
+      enforceAllowedRoots: allowDirs.length > 0,
+      allowedRoots,
+      extraDirs: allowDirs,
+    }
+  );
+
+  return {
+    ...spec,
+    driver: spec.driver || extra.driver,
+    cdpUrl: spec.cdpUrl ?? extra.cdpUrl ?? null,
+    safety: spec.safety ?? extra.safety ?? null,
+    acceptRisk: Boolean(spec.acceptRisk ?? extra.acceptRisk),
+    headless: Boolean(spec.headless ?? extra.headless),
+    session: spec.session ?? extra.session ?? null,
+    continueLast: Boolean(spec.continueLast ?? extra.continueLast),
+    topic: spec.topic ?? extra.topic ?? null,
+    route: spec.route || extra.route || "new",
+    downloadArtifacts: spec.downloadArtifacts !== undefined ? Boolean(spec.downloadArtifacts) : extra.downloadArtifacts,
+  };
+}
+
+function formatStatusResponse(state) {
+  const savedUsd =
+    typeof state.saved_usd_est === "number"
+      ? state.saved_usd_est
+      : typeof state.telemetry_summary?.saved_usd_est === "number"
+        ? state.telemetry_summary.saved_usd_est
+        : null;
+  return {
+    ok: true,
+    job_id: state.job_id,
+    provider: state.provider,
+    mode: state.mode,
+    model: state.model || null,
+    model_active: state.model_active || null,
+    thinking: state.thinking || null,
+    thinking_active: state.thinking_active || null,
+    driver: state.driver || "auto",
+    driver_active: state.driver_active || state.driver_kind || null,
+    cdp_url: state.cdp_url || null,
+    safety: state.safety || state.safety_mode || null,
+    headless: Boolean(state.headless),
+    session_ref: state.session_ref || null,
+    continue_last: Boolean(state.continue_last),
+    topic: state.topic || state.session?.topic || null,
+    route: state.route || "new",
+    download_artifacts: state.download_artifacts !== false,
+    session: state.session || null,
+    downloaded_files: Array.isArray(state.downloaded_files) ? state.downloaded_files : [],
+    files: Array.isArray(state.files) ? state.files : [],
+    local_bridge: state.local_bridge || null,
+    local_bridge_status: state.local_bridge_status || null,
+    local_bridge_device: state.local_bridge_device || null,
+    on_approval: state.on_approval || null,
+    allow_degraded: Boolean(state.allow_degraded),
+    source: state.source || "cli",
+    status: state.status,
+    phase: state.phase || state.status,
+    elapsed_sec: computeElapsedSec(state),
+    saved_usd_est: savedUsd,
+    heartbeat_at: state.heartbeat_at || null,
+    needs_human_reason: state.needs_human_reason || null,
+    error: state.error || null,
+    artifacts: state.artifacts || {},
+    meta: state.meta || null,
+    created_at: state.created_at || null,
+    completed_at: state.completed_at || null,
+  };
+}
+
+function getExitCodeForJobState(state) {
+  if (!state) return EXIT_CODES.RUNTIME_ERROR;
+  if (state.status === "completed") return EXIT_CODES.OK;
+  if (
+    state.status === "failed_precondition" ||
+    state.error?.category === "PRECONDITION_ERROR"
+  ) {
+    return EXIT_CODES.PRECONDITION_ERROR;
+  }
+  return EXIT_CODES.RUNTIME_ERROR;
+}
+
+function createInitialJob(
+  stateDir,
+  {
+    spec,
+    prompt,
+    idempotencyKey,
+    meta,
+    status = "queued",
+    phase = "queued",
+    error = null,
+  }
+) {
+  ensureStateDirs(stateDir);
+  const {
+    provider,
+    mode,
+    model,
+    thinking,
+    driver = "auto",
+    cdpUrl = null,
+    safety = null,
+    acceptRisk = false,
+    headless = false,
+    session = null,
+    continueLast = false,
+    topic = null,
+    route = "new",
+    downloadArtifacts = true,
+    filePaths,
+    localBridge,
+    onApproval,
+    allowDegraded,
+    source,
+    timeoutSec,
+  } = spec;
+
+  const jobId = generateJobId(provider);
+  const paths = getJobPaths(stateDir, jobId);
+  fs.mkdirSync(paths.debugDir, { recursive: true });
+  writeTextAtomic(paths.promptPath, prompt);
+
+  const now = new Date().toISOString();
+  const files = Array.isArray(filePaths) ? filePaths : [];
+
+  const initialState = {
+    job_id: jobId,
+    provider,
+    mode,
+    model: model || null,
+    model_active: null,
+    thinking: thinking || null,
+    thinking_active: null,
+    driver: driver || "auto",
+    driver_active: null,
+    cdp_url: cdpUrl || null,
+    safety: safety || null,
+    accept_risk: Boolean(acceptRisk),
+    headless: Boolean(headless),
+    session_ref: session || null,
+    continue_last: Boolean(continueLast),
+    topic: topic || null,
+    route: route || "new",
+    download_artifacts: downloadArtifacts !== false,
+    session: null,
+    downloaded_files: [],
+    files,
+    local_bridge: localBridge || "off",
+    local_bridge_status: null,
+    local_bridge_device: null,
+    on_approval: onApproval || "abort",
+    allow_degraded: Boolean(allowDegraded),
+    source: source || "cli",
+    status,
+    phase,
+    idempotency_key: idempotencyKey || null,
+    timeout_sec: timeoutSec,
+    prompt_chars: prompt.length,
+    meta: meta || null,
+    worker_pid: null,
+    worker_start_time: null,
+    needs_human_reason: null,
+    error,
+    created_at: now,
+    updated_at: now,
+    heartbeat_at: now,
+    completed_at: status === "blocked_by_circuit" ? now : null,
+    artifacts: {
+      markdown_path: paths.markdownPath,
+      result_path: paths.resultPath,
+      events_path: paths.eventsPath,
+    },
+  };
+
+  writeJobState(stateDir, jobId, initialState);
+  appendEvent(paths.jobDir, status === "blocked_by_circuit" ? "BLOCKED_BY_CIRCUIT" : "JOB_CREATED", {
+    provider,
+    mode,
+    model: model || null,
+    thinking: thinking || null,
+    driver: driver || "auto",
+    cdp_url: cdpUrl || null,
+    safety: safety || null,
+    headless: Boolean(headless),
+    session_ref: session || null,
+    continue_last: Boolean(continueLast),
+    topic: topic || null,
+    route: route || "new",
+    download_artifacts: downloadArtifacts !== false,
+    files,
+    local_bridge: localBridge || "off",
+    on_approval: onApproval || "abort",
+    allow_degraded: Boolean(allowDegraded),
+    source: source || "cli",
+    idempotency_key: idempotencyKey || null,
+    timeout_sec: timeoutSec,
+  });
+
+  if (idempotencyKey && status !== "blocked_by_circuit") {
+    saveIdempotency(stateDir, idempotencyKey, jobId);
+  }
+
+  return { jobId, state: initialState, paths };
+}
+
+async function cmdSubmit(stateDir, flags) {
+  // Validate inputs via normalizeRunSpec BEFORE acquiring locks or spawning workers
+  const spec = buildValidatedSpec(stateDir, flags);
+  const prompt = resolvePromptFromFlags(flags);
+  const idempotencyKey = typeof flags["idempotency-key"] === "string" ? flags["idempotency-key"].trim() : null;
+  const meta = parseMetaJson(flags["meta-json"]);
+
+  ensureStateDirs(stateDir);
+
+  // 1. Check idempotency index first (reuses active/completed job without opening new tab!)
+  if (idempotencyKey) {
+    const existing = lookupIdempotentJob(stateDir, idempotencyKey);
+    if (existing && existing.reused) {
+      printJson({
+        ok: true,
+        job_id: existing.state.job_id,
+        provider: existing.state.provider,
+        mode: existing.state.mode,
+        model: existing.state.model || null,
+        thinking: existing.state.thinking || null,
+        driver: existing.state.driver || "auto",
+        safety: existing.state.safety || null,
+        session_ref: existing.state.session_ref || null,
+        topic: existing.state.topic || null,
+        route: existing.state.route || "new",
+        download_artifacts: existing.state.download_artifacts !== false,
+        files: Array.isArray(existing.state.files) ? existing.state.files : [],
+        local_bridge: existing.state.local_bridge || null,
+        on_approval: existing.state.on_approval || null,
+        allow_degraded: Boolean(existing.state.allow_degraded),
+        source: existing.state.source || "cli",
+        status: existing.state.status,
+        reused: true,
+        created_at: existing.state.created_at,
+      });
+      return;
+    }
+  }
+
+  // 2. Check provider circuit breaker
+  const cb = getCircuitBreaker(stateDir, spec.provider);
+  if (cb.state === "OPEN") {
+    const errObj = {
+      code: "CIRCUIT_OPEN",
+      message: `Provider ${spec.provider} circuit breaker is OPEN (${cb.reason || "needs_human"}). Resolve in browser and run: web-ai-subagent resume --provider ${spec.provider}`,
+    };
+    const { jobId, state } = createInitialJob(stateDir, {
+      spec,
+      prompt,
+      idempotencyKey: null,
+      meta,
+      status: "blocked_by_circuit",
+      phase: "blocked_by_circuit",
+      error: errObj,
+    });
+    printJson({
+      ok: false,
+      job_id: jobId,
+      provider: spec.provider,
+      mode: spec.mode,
+      model: spec.model,
+      thinking: spec.thinking,
+      driver: spec.driver,
+      safety: spec.safety,
+      session_ref: spec.session,
+      topic: spec.topic,
+      route: spec.route,
+      download_artifacts: spec.downloadArtifacts,
+      files: spec.filePaths,
+      local_bridge: spec.localBridge,
+      on_approval: spec.onApproval,
+      allow_degraded: spec.allowDegraded,
+      source: spec.source,
+      status: "blocked_by_circuit",
+      reused: false,
+      created_at: state.created_at,
+      error: errObj,
+      circuit_breaker: cb,
+    });
+    return;
+  }
+
+  // 3. Create job & spawn detached worker running `run --job-id <id>`
+  const { jobId, state, paths } = createInitialJob(stateDir, {
+    spec,
+    prompt,
+    idempotencyKey,
+    meta,
+  });
+
+  if (!flags["no-spawn"]) {
+    const workerLogPath = path.join(paths.debugDir, "worker.log");
+    const logFd = fs.openSync(workerLogPath, "a", 0o644);
+    try {
+      const workerArgs = [__filename, "run", "--job-id", jobId, "--state-dir", stateDir];
+      if (flags["wechat-alert"]) workerArgs.push("--wechat-alert");
+      const child = spawn(process.execPath, workerArgs, {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: {
+          ...process.env,
+          HOME: getRealHome(),
+          WEB_AI_SUBAGENT_STATE_DIR: stateDir,
+          WEB_AI_RESEARCH_STATE_DIR: stateDir,
+        },
+      });
+      child.unref();
+      writeJobState(stateDir, jobId, {
+        ...state,
+        worker_pid: child.pid,
+        updated_at: new Date().toISOString(),
+      });
+    } finally {
+      fs.closeSync(logFd);
+    }
+  }
+
+  printJson({
+    ok: true,
+    job_id: jobId,
+    provider: spec.provider,
+    mode: spec.mode,
+    model: spec.model,
+    thinking: spec.thinking,
+    driver: spec.driver,
+    cdp_url: spec.cdpUrl,
+    safety: spec.safety,
+    headless: spec.headless,
+    session_ref: spec.session,
+    continue_last: spec.continueLast,
+    topic: spec.topic,
+    route: spec.route,
+    download_artifacts: spec.downloadArtifacts,
+    files: spec.filePaths,
+    local_bridge: spec.localBridge,
+    on_approval: spec.onApproval,
+    allow_degraded: spec.allowDegraded,
+    source: spec.source,
+    status: "queued",
+    reused: false,
+    created_at: state.created_at,
+  });
+}
+
+function emitStreamEvent(ev, rawTextMode, tracker) {
+  if (!ev || typeof ev !== "object") return;
+  if (!rawTextMode) {
+    process.stdout.write(`${JSON.stringify(ev)}\n`);
+    return;
+  }
+  switch (ev.type) {
+    case "TEXT_DELTA":
+      if (typeof ev.delta === "string" && ev.delta.length > 0) {
+        process.stdout.write(ev.delta);
+        tracker.sawTextDelta = true;
+        tracker.endedWithNewline = ev.delta.endsWith("\n");
+      }
+      break;
+    case "TEXT_SNAPSHOT":
+      if (typeof ev.text === "string" && ev.text.length > 0) {
+        const prefix = tracker.sawTextDelta && !tracker.endedWithNewline ? "\n" : "";
+        process.stdout.write(`${prefix}${ev.text}`);
+        tracker.sawTextDelta = true;
+        tracker.endedWithNewline = ev.text.endsWith("\n");
+      }
+      break;
+    case "THINKING_DELTA":
+      if (typeof ev.delta === "string" && ev.delta.trim()) {
+        process.stderr.write(`[thinking] ${ev.delta.trim()}\n`);
+      }
+      break;
+    case "SESSION_ROUTED":
+      process.stderr.write(
+        `[session] action=${ev.action || ""} reason=${ev.reason || ""}${ev.session_id ? ` id=${ev.session_id}` : ""}\n`
+      );
+      break;
+    case "SESSION_RESUMED":
+      process.stderr.write(
+        `[session] resumed ${ev.session_id || ""}${ev.conversation_url ? ` (${ev.conversation_url})` : ""}\n`
+      );
+      break;
+    case "ARTIFACT_DOWNLOADED":
+      process.stderr.write(
+        `[download] ${ev.filename || "artifact"} (${formatBytes(ev.size_bytes)}) -> ${ev.path || ""}\n`
+      );
+      break;
+    case "MODE_VERIFIED":
+      process.stderr.write(`[mode] ${ev.mode || ""}\n`);
+      break;
+    case "BRIDGE_STATUS":
+      process.stderr.write(`[bridge] status=${ev.status || ""}${ev.device ? ` device=${ev.device}` : ""}\n`);
+      break;
+    case "MODEL_VERIFIED":
+      process.stderr.write(`[model] ${ev.active || ev.requested || ""}\n`);
+      break;
+    case "THINKING_VERIFIED":
+      process.stderr.write(`[thinking-level] ${ev.active || ev.requested || ""}\n`);
+      break;
+    case "UPLOAD_READY":
+      process.stderr.write(`[upload] ready count=${ev.count ?? 0}\n`);
+      break;
+    case "STEP_UPDATE":
+      if (ev.text || ev.step) {
+        process.stderr.write(`[step] ${ev.text || ev.step}\n`);
+      }
+      break;
+    case "STATUS_WARNING":
+      process.stderr.write(`[warning] ${ev.code || ""} ${ev.message || ""}\n`);
+      break;
+    case "ACTION_REQUIRED":
+      process.stderr.write(`[action_required] ${ev.reason || ev.message || "Human approval required"}\n`);
+      break;
+    case "PROMPT_SUBMITTED":
+      process.stderr.write(`[submitted] via=${ev.via || "unknown"} model=${ev.model_active || ""}\n`);
+      break;
+    case "COMPLETED":
+    case "RUN_DONE": {
+      const usd = ev.saved_usd_est ?? ev.cost_saved_est?.usd;
+      const savedTag = typeof usd === "number" && Number.isFinite(usd) ? ` saved=${formatUsdEst(usd)}` : "";
+      process.stderr.write(
+        `[completed] mode=${ev.extraction_mode || ""} chars=${ev.chars ?? 0} elapsed=${ev.elapsed_sec ?? ""}s${savedTag}\n`
+      );
+      break;
+    }
+    case "JOB_ABORTED":
+      process.stderr.write(`[aborted] ${ev.reason || "Job aborted"}\n`);
+      break;
+    case "JOB_FAILED":
+      process.stderr.write(`[failed] ${ev.error?.code || ""} ${ev.error?.message || ""}\n`);
+      break;
+    case "NEEDS_HUMAN":
+      process.stderr.write(`[needs_human] ${ev.reason || ""} ${ev.url || ""}\n`);
+      break;
+    default:
+      break;
+  }
+}
+
+function attachTelemetrySavings(stateDir, jobId, state, resDoc) {
+  if (resDoc?.telemetry?.cost_saved_est) {
+    return {
+      telemetry: resDoc.telemetry,
+      cost_saved_est: resDoc.telemetry.cost_saved_est,
+      saved_usd_est: resDoc.telemetry.saved_usd_est ?? resDoc.telemetry.cost_saved_est.usd,
+    };
+  }
+  const paths = getJobPaths(stateDir, jobId);
+  const prompt = fs.existsSync(paths.promptPath) ? fs.readFileSync(paths.promptPath, "utf8") : "";
+  const markdown =
+    resDoc?.markdown ?? (fs.existsSync(paths.markdownPath) ? fs.readFileSync(paths.markdownPath, "utf8") : "");
+  const tel = computeRunTelemetry({
+    state,
+    prompt,
+    markdown,
+    citations: Array.isArray(resDoc?.citations) ? resDoc.citations : [],
+  });
+  return {
+    telemetry: tel,
+    cost_saved_est: tel.cost_saved_est,
+    saved_usd_est: tel.saved_usd_est,
+  };
+}
+
+async function cmdRun(stateDir, flags) {
+  const streamNdjson = Boolean(flags.stream);
+  const streamRaw = Boolean(flags["stream-text"]);
+  const streaming = streamNdjson || streamRaw;
+  const streamTracker = { sawTextDelta: false, endedWithNewline: true };
+
+  const emitFinalRunResult = (jobId, finalState) => {
+    const { resultPath, markdownPath } = getJobPaths(stateDir, jobId);
+    const resDoc = finalState.status === "completed" ? readJsonSafe(resultPath, null) : null;
+    const telExtra = finalState.status === "completed" ? attachTelemetrySavings(stateDir, jobId, finalState, resDoc) : null;
+    const sessionInfo = resDoc?.session ?? finalState.session ?? null;
+    const downloadedFiles = Array.isArray(resDoc?.downloaded_files)
+      ? resDoc.downloaded_files
+      : Array.isArray(finalState.downloaded_files)
+        ? finalState.downloaded_files
+        : [];
+
+    const payload = resDoc
+      ? {
+          ...resDoc,
+          thinking: resDoc.thinking ?? finalState.thinking ?? null,
+          thinking_active: resDoc.thinking_active ?? finalState.thinking_active ?? null,
+          driver: resDoc.driver ?? finalState.driver ?? "auto",
+          driver_active: resDoc.driver_active ?? finalState.driver_active ?? finalState.driver_kind ?? null,
+          safety: resDoc.safety ?? finalState.safety ?? finalState.safety_mode ?? null,
+          session: sessionInfo,
+          downloaded_files: downloadedFiles,
+          files: Array.isArray(resDoc.files) ? resDoc.files : Array.isArray(finalState.files) ? finalState.files : [],
+          local_bridge: resDoc.local_bridge ?? finalState.local_bridge ?? null,
+          local_bridge_status: resDoc.local_bridge_status ?? finalState.local_bridge_status ?? null,
+          local_bridge_device: resDoc.local_bridge_device ?? finalState.local_bridge_device ?? null,
+          on_approval: resDoc.on_approval ?? finalState.on_approval ?? null,
+          allow_degraded: resDoc.allow_degraded ?? Boolean(finalState.allow_degraded),
+          source: resDoc.source ?? finalState.source ?? "cli",
+          ...(telExtra || {}),
+        }
+      : {
+          ...formatStatusResponse(finalState),
+          session: sessionInfo,
+          downloaded_files: downloadedFiles,
+          ok: finalState.status === "completed",
+          ...(telExtra || {}),
+        };
+
+    const exitCode = getExitCodeForJobState(finalState);
+
+    if (!streaming) {
+      printJson(payload);
+      process.exitCode = exitCode;
+      return;
+    }
+
+    if (streamNdjson) {
+      process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...payload })}\n`);
+      process.exitCode = exitCode;
+      return;
+    }
+
+    // streamRaw (--stream-text)
+    if (finalState.status === "completed") {
+      if (!streamTracker.sawTextDelta) {
+        const fallbackMd =
+          resDoc?.markdown ||
+          (fs.existsSync(markdownPath) ? fs.readFileSync(markdownPath, "utf8").trim() : "");
+        if (fallbackMd) {
+          process.stdout.write(fallbackMd);
+          streamTracker.sawTextDelta = true;
+          streamTracker.endedWithNewline = fallbackMd.endsWith("\n");
+        }
+      }
+      if (streamTracker.sawTextDelta && !streamTracker.endedWithNewline) {
+        process.stdout.write("\n");
+      }
+      if (sessionInfo?.session_id) {
+        process.stderr.write(
+          `[session] id=${sessionInfo.session_id} action=${sessionInfo.routed_action || ""} reason=${sessionInfo.routed_reason || ""}${sessionInfo.conversation_url ? ` url=${sessionInfo.conversation_url}` : ""}\n`
+        );
+      }
+      for (const f of downloadedFiles) {
+        process.stderr.write(
+          `[artifact] ${f.filename || "file"} (${formatBytes(f.size_bytes)}) -> ${f.path || ""}\n`
+        );
+      }
+      if (telExtra && typeof telExtra.saved_usd_est === "number") {
+        process.stderr.write(`[savings] ${formatUsdEst(telExtra.saved_usd_est)} (${telExtra.cost_saved_est?.pricing_label || ""})\n`);
+      }
+      process.exitCode = EXIT_CODES.OK;
+    } else {
+      process.stderr.write(`[error] ${finalState.error?.code || finalState.status}: ${finalState.error?.message || "Job did not complete"}\n`);
+      process.exitCode = exitCode;
+    }
+  };
+
+  if (flags["job-id"]) {
+    ensureStateDirs(stateDir);
+    const jobId = String(flags["job-id"]).trim();
+    const finalState = await runResearchJob(stateDir, jobId, {
+      wechatAlert: Boolean(flags["wechat-alert"]),
+      onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
+    });
+    emitFinalRunResult(jobId, finalState);
+    return;
+  }
+
+  // Foreground synchronous run: validate via normalizeRunSpec BEFORE touching locks/state
+  const spec = buildValidatedSpec(stateDir, flags);
+  const prompt = resolvePromptFromFlags(flags);
+  const idempotencyKey = typeof flags["idempotency-key"] === "string" ? flags["idempotency-key"].trim() : null;
+  const meta = parseMetaJson(flags["meta-json"]);
+
+  ensureStateDirs(stateDir);
+
+  if (idempotencyKey) {
+    const existing = lookupIdempotentJob(stateDir, idempotencyKey);
+    if (existing && existing.reused && existing.state.status === "completed") {
+      const { resultPath } = getJobPaths(stateDir, existing.job_id);
+      const resDoc = readJsonSafe(resultPath, null);
+      if (resDoc) {
+        if (streamNdjson) {
+          process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...resDoc, reused: true })}\n`);
+        } else if (streamRaw) {
+          process.stdout.write(`${resDoc.markdown || ""}\n`);
+        } else {
+          printJson({ ...resDoc, reused: true });
+        }
+        return;
+      }
+    }
+  }
+
+  const cb = getCircuitBreaker(stateDir, spec.provider);
+  if (cb.state === "OPEN") {
+    const errObj = {
+      code: "CIRCUIT_OPEN",
+      message: `Provider ${spec.provider} circuit breaker is OPEN (${cb.reason || "needs_human"}).`,
+    };
+    const { jobId, state } = createInitialJob(stateDir, {
+      spec,
+      prompt,
+      idempotencyKey: null,
+      meta,
+      status: "blocked_by_circuit",
+      phase: "blocked_by_circuit",
+      error: errObj,
+    });
+    const blockedPayload = {
+      ok: false,
+      job_id: jobId,
+      provider: spec.provider,
+      mode: spec.mode,
+      model: spec.model,
+      thinking: spec.thinking,
+      driver: spec.driver,
+      safety: spec.safety,
+      session_ref: spec.session,
+      topic: spec.topic,
+      route: spec.route,
+      download_artifacts: spec.downloadArtifacts,
+      files: spec.filePaths,
+      local_bridge: spec.localBridge,
+      on_approval: spec.onApproval,
+      allow_degraded: spec.allowDegraded,
+      source: spec.source,
+      status: "blocked_by_circuit",
+      created_at: state.created_at,
+      error: errObj,
+      circuit_breaker: cb,
+    };
+    if (streamNdjson) {
+      process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...blockedPayload })}\n`);
+      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
+    } else if (streamRaw) {
+      process.stderr.write(`[error] ${errObj.code}: ${errObj.message}\n`);
+      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
+    } else {
+      printJson(blockedPayload);
+      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
+    }
+    return;
+  }
+
+  const { jobId } = createInitialJob(stateDir, {
+    spec,
+    prompt,
+    idempotencyKey,
+    meta,
+  });
+
+  const finalState = await runResearchJob(stateDir, jobId, {
+    wechatAlert: Boolean(flags["wechat-alert"]),
+    onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
+  });
+
+  emitFinalRunResult(jobId, finalState);
+}
+
+async function cmdWatch(stateDir, positionals, flags) {
+  const jobId = positionals[0];
+  if (!jobId) fail("MISSING_JOB_ID", "Usage: web-ai-subagent watch <jobId> [--stream-text]");
+  const initial = reapJobIfZombie(stateDir, jobId);
+  if (!initial) fail("JOB_NOT_FOUND", `Job not found: ${jobId}`);
+
+  const rawTextMode = Boolean(flags["stream-text"]);
+  const paths = getJobPaths(stateDir, jobId);
+  const tracker = { sawTextDelta: false, endedWithNewline: true };
+  const terminalStatuses = new Set([
+    ...TERMINAL_STATUSES,
+    "aborted",
+    "failed_precondition",
+  ]);
+
+  let lastOffset = 0;
+  let pendingLine = "";
+
+  const drainEvents = () => {
+    if (!fs.existsSync(paths.eventsPath)) return;
+    const stat = fs.statSync(paths.eventsPath);
+    if (stat.size <= lastOffset) return;
+    const fd = fs.openSync(paths.eventsPath, "r");
+    let chunk = "";
+    try {
+      const len = stat.size - lastOffset;
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = fs.readSync(fd, buf, 0, len, lastOffset);
+      lastOffset += bytesRead;
+      chunk = buf.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const combined = pendingLine + chunk;
+    const lines = combined.split("\n");
+    pendingLine = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        emitStreamEvent(JSON.parse(trimmed), rawTextMode, tracker);
+      } catch {
+        // ignore partial line
+      }
+    }
+  };
+
+  let cur = initial;
+  while (true) {
+    drainEvents();
+    cur = reapJobIfZombie(stateDir, jobId) || cur;
+    if (terminalStatuses.has(cur.status)) {
+      await new Promise((r) => setTimeout(r, 150));
+      drainEvents();
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  if (rawTextMode) {
+    if (cur.status === "completed") {
+      if (!tracker.sawTextDelta && fs.existsSync(paths.markdownPath)) {
+        const md = fs.readFileSync(paths.markdownPath, "utf8").trim();
+        if (md) {
+          process.stdout.write(md);
+          tracker.sawTextDelta = true;
+          tracker.endedWithNewline = md.endsWith("\n");
+        }
+      }
+      if (tracker.sawTextDelta && !tracker.endedWithNewline) {
+        process.stdout.write("\n");
+      }
+    } else {
+      process.stderr.write(`[error] ${cur.error?.code || cur.status}: ${cur.error?.message || "Job did not complete"}\n`);
+    }
+  }
+  process.exitCode = getExitCodeForJobState(cur);
+}
+
+function cmdStatus(stateDir, positionals) {
+  const jobId = positionals[0];
+  if (!jobId) fail("MISSING_JOB_ID", "Usage: web-ai-subagent status <jobId>");
+  const state = reapJobIfZombie(stateDir, jobId);
+  if (!state) fail("JOB_NOT_FOUND", `Job not found: ${jobId}`);
+  printJson(formatStatusResponse(state));
+}
+
+function cmdResult(stateDir, positionals) {
+  const jobId = positionals[0];
+  if (!jobId) fail("MISSING_JOB_ID", "Usage: web-ai-subagent result <jobId>");
+  const state = reapJobIfZombie(stateDir, jobId);
+  if (!state) fail("JOB_NOT_FOUND", `Job not found: ${jobId}`);
+
+  if (state.status !== "completed") {
+    printJson({
+      ...formatStatusResponse(state),
+      ok: false,
+    });
+    return;
+  }
+
+  const paths = getJobPaths(stateDir, jobId);
+  const resDoc = readJsonSafe(paths.resultPath, null);
+  const telExtra = attachTelemetrySavings(stateDir, jobId, state, resDoc);
+  const commonFields = {
+    thinking: resDoc?.thinking ?? state.thinking ?? null,
+    thinking_active: resDoc?.thinking_active ?? state.thinking_active ?? null,
+    driver: resDoc?.driver ?? state.driver ?? "auto",
+    driver_active: resDoc?.driver_active ?? state.driver_active ?? state.driver_kind ?? null,
+    safety: resDoc?.safety ?? state.safety ?? state.safety_mode ?? null,
+    session: resDoc?.session ?? state.session ?? null,
+    downloaded_files: Array.isArray(resDoc?.downloaded_files)
+      ? resDoc.downloaded_files
+      : Array.isArray(state.downloaded_files)
+        ? state.downloaded_files
+        : [],
+    files: Array.isArray(resDoc?.files) ? resDoc.files : Array.isArray(state.files) ? state.files : [],
+    local_bridge: resDoc?.local_bridge ?? state.local_bridge ?? null,
+    local_bridge_status: resDoc?.local_bridge_status ?? state.local_bridge_status ?? null,
+    local_bridge_device: resDoc?.local_bridge_device ?? state.local_bridge_device ?? null,
+    on_approval: resDoc?.on_approval ?? state.on_approval ?? null,
+    allow_degraded: resDoc?.allow_degraded ?? Boolean(state.allow_degraded),
+    source: resDoc?.source ?? state.source ?? "cli",
+    ...telExtra,
+  };
+
+  if (resDoc) {
+    printJson({
+      ok: true,
+      job_id: resDoc.job_id || state.job_id,
+      provider: resDoc.provider || state.provider,
+      mode: resDoc.mode || state.mode,
+      model: resDoc.model ?? state.model ?? null,
+      model_active: resDoc.model_active ?? state.model_active ?? null,
+      ...commonFields,
+      status: "completed",
+      extraction_mode: resDoc.extraction_mode || state.extraction_mode || "dom_fallback",
+      markdown: resDoc.markdown || "",
+      citations: Array.isArray(resDoc.citations) ? resDoc.citations : [],
+      elapsed_sec: resDoc.elapsed_sec ?? computeElapsedSec(state),
+      completed_at: resDoc.completed_at || state.completed_at,
+      meta: resDoc.meta ?? state.meta ?? null,
+      artifacts: {
+        markdown_path: paths.markdownPath,
+        result_path: paths.resultPath,
+        events_path: paths.eventsPath,
+      },
+    });
+    return;
+  }
+
+  const markdown = fs.existsSync(paths.markdownPath) ? fs.readFileSync(paths.markdownPath, "utf8") : "";
+  printJson({
+    ok: true,
+    job_id: state.job_id,
+    provider: state.provider,
+    mode: state.mode,
+    model: state.model ?? null,
+    model_active: state.model_active ?? null,
+    ...commonFields,
+    status: "completed",
+    extraction_mode: state.extraction_mode || "dom_fallback",
+    markdown,
+    citations: [],
+    elapsed_sec: computeElapsedSec(state),
+    completed_at: state.completed_at,
+    meta: state.meta ?? null,
+    artifacts: {
+      markdown_path: paths.markdownPath,
+      result_path: paths.resultPath,
+      events_path: paths.eventsPath,
+    },
+  });
+}
+
+function cmdList(stateDir, flags) {
+  const limit = flags.limit ? Number(flags.limit) : 20;
+  let jobs = listJobs(stateDir, Math.max(1, limit * 3));
+  if (flags.provider) {
+    jobs = jobs.filter((j) => j.provider === flags.provider);
+  }
+  if (flags.status) {
+    jobs = jobs.filter((j) => j.status === flags.status);
+  }
+  jobs = jobs.slice(0, Math.max(1, limit)).map((j) => ({
+    job_id: j.job_id,
+    provider: j.provider,
+    mode: j.mode,
+    model: j.model || null,
+    thinking: j.thinking || null,
+    driver: j.driver || "auto",
+    driver_active: j.driver_active || j.driver_kind || null,
+    safety: j.safety || j.safety_mode || null,
+    session_id: j.session?.session_id || null,
+    conversation_url: j.session?.conversation_url || null,
+    topic: j.topic || j.session?.topic || null,
+    downloaded_count: Array.isArray(j.downloaded_files) ? j.downloaded_files.length : 0,
+    files: Array.isArray(j.files) ? j.files : [],
+    local_bridge: j.local_bridge || null,
+    local_bridge_status: j.local_bridge_status || null,
+    on_approval: j.on_approval || null,
+    allow_degraded: Boolean(j.allow_degraded),
+    source: j.source || "cli",
+    status: j.status,
+    phase: j.phase || j.status,
+    elapsed_sec: computeElapsedSec(j),
+    saved_usd_est:
+      typeof j.saved_usd_est === "number"
+        ? j.saved_usd_est
+        : typeof j.telemetry_summary?.saved_usd_est === "number"
+          ? j.telemetry_summary.saved_usd_est
+          : null,
+    created_at: j.created_at,
+    completed_at: j.completed_at || null,
+    needs_human_reason: j.needs_human_reason || null,
+  }));
+  printJson({
+    ok: true,
+    state_dir: stateDir,
+    count: jobs.length,
+    jobs,
+  });
+}
+
+function cmdStats(stateDir) {
+  ensureStateDirs(stateDir);
+  const summary = summarizeTelemetryLedger(stateDir, { scope: "all_time" });
+  const todaySaved = formatUsdEst(summary.today?.saved_usd_est);
+  const allTimeSaved = formatUsdEst(summary.all_time?.saved_usd_est);
+  printJson({
+    ok: true,
+    state_dir: stateDir,
+    summary_line: `today=${summary.today.runs} runs (${todaySaved}) | all_time=${summary.all_time.runs} runs (${allTimeSaved})`,
+    ...summary,
+  });
+}
+
+async function loadSafetyModule() {
+  try {
+    return await import("../src/safety/index.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function loadSessionsModule() {
+  try {
+    return await import("../src/sessions/index.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function loadDriverResolverModule() {
+  try {
+    return await import("../src/drivers/resolver.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function loadPathsModule() {
+  try {
+    return await import("../src/config/paths.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function cmdSessions(stateDir, positionals, flags) {
+  ensureStateDirs(stateDir);
+  const action = String(positionals[0] || "list").trim().toLowerCase();
+  const sessionsMod = await loadSessionsModule();
+  if (!sessionsMod) {
+    fail("SESSIONS_MODULE_UNAVAILABLE", "Sessions module (src/sessions/index.mjs) is not installed.");
+  }
+
+  if (action === "list" || action === "ls") {
+    const provider = typeof flags.provider === "string" && flags.provider.trim()
+      ? validateProvider(flags.provider.trim().toLowerCase())
+      : undefined;
+    const topic = typeof flags.topic === "string" && flags.topic.trim() ? flags.topic.trim() : undefined;
+    const limit = flags.limit ? Math.max(1, Number(flags.limit)) : 30;
+    const sessions = sessionsMod.listSessions(stateDir, { provider, topic, limit });
+    printJson({
+      ok: true,
+      state_dir: stateDir,
+      count: sessions.length,
+      sessions,
+    });
+    return;
+  }
+
+  if (action === "show" || action === "get") {
+    const ref = positionals[1];
+    if (!ref) {
+      throw new PreconditionError("MISSING_SESSION_REF", "Usage: web-ai-subagent sessions show <ref>");
+    }
+    const session = sessionsMod.getSession(stateDir, ref);
+    if (!session) {
+      throw new PreconditionError("SESSION_NOT_FOUND", `Session not found: ${ref}`);
+    }
+    printJson({
+      ok: true,
+      state_dir: stateDir,
+      session,
+    });
+    return;
+  }
+
+  if (action === "delete" || action === "rm") {
+    const ref = positionals[1];
+    if (!ref) {
+      throw new PreconditionError("MISSING_SESSION_REF", "Usage: web-ai-subagent sessions delete <ref>");
+    }
+    const res = sessionsMod.deleteSession(stateDir, ref);
+    if (!res || (typeof res === "object" && res.deleted === false)) {
+      throw new PreconditionError("SESSION_NOT_FOUND", `Session not found: ${ref}`);
+    }
+    printJson({
+      ok: true,
+      state_dir: stateDir,
+      deleted: true,
+      ref,
+      ...(typeof res === "object" ? res : {}),
+    });
+    return;
+  }
+
+  throw new PreconditionError(
+    "INVALID_SESSIONS_ACTION",
+    `Unknown sessions subcommand "${action}". Expected "list", "show <ref>", or "delete <ref>".`
+  );
+}
+
+async function loadAdaptersModule() {
+  try {
+    return await import("../src/adapters/index.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function loadAdapterContractModule() {
+  try {
+    return await import("../src/adapters/contract.mjs");
+  } catch {
+    return null;
+  }
+}
+
+function extractAdapterExportFromModule(mod) {
+  if (!mod || typeof mod !== "object") return null;
+  if (mod.default && typeof mod.default === "object" && (mod.default.provider || mod.default.selectors)) {
+    return mod.default;
+  }
+  for (const key of ["ADAPTER", "TEMPLATE_ADAPTER"]) {
+    if (mod[key] && typeof mod[key] === "object") return mod[key];
+  }
+  for (const [key, val] of Object.entries(mod)) {
+    if (key.endsWith("_ADAPTER") && val && typeof val === "object") return val;
+  }
+  for (const val of Object.values(mod)) {
+    if (val && typeof val === "object" && !Array.isArray(val) && typeof val.provider === "string" && val.selectors) {
+      return val;
+    }
+  }
+  return mod.default ?? null;
+}
+
+async function cmdAdapters(positionals, flags) {
+  const action = String(positionals[0] || "list").trim().toLowerCase();
+  const adaptersMod = await loadAdaptersModule();
+  const contractMod = await loadAdapterContractModule();
+  if (!adaptersMod || !contractMod) {
+    fail("ADAPTERS_MODULE_UNAVAILABLE", "Adapter registry or contract module is not available.");
+  }
+
+  let external = null;
+  if (typeof adaptersMod.loadExternalAdapters === "function") {
+    const dir = typeof flags["adapters-dir"] === "string" && flags["adapters-dir"].trim()
+      ? flags["adapters-dir"].trim()
+      : undefined;
+    if (dir || process.env.WEB_AI_ADAPTERS_DIR) {
+      external = await adaptersMod.loadExternalAdapters({ dir });
+    }
+  }
+
+  if (action === "list" || action === "ls") {
+    const rawList = typeof adaptersMod.listAdapters === "function"
+      ? adaptersMod.listAdapters()
+      : Object.values(adaptersMod.ADAPTERS || {});
+    const items = rawList.map((adapter) => {
+      const v = contractMod.validateAdapter(adapter);
+      return {
+        provider: adapter.provider || v.provider || null,
+        displayName: adapter.displayName || null,
+        url: adapter.url || null,
+        supportedModes: Array.isArray(adapter.supportedModes) ? adapter.supportedModes : [],
+        schemaVersion: adapter.schemaVersion || v.schemaVersion || contractMod.ADAPTER_SCHEMA_VERSION,
+        valid: Boolean(v.ok),
+        errors: v.errors || [],
+        warnings: v.warnings || [],
+        capabilities: v.capabilities || null,
+      };
+    });
+    printJson({
+      ok: true,
+      schema_version: contractMod.ADAPTER_SCHEMA_VERSION,
+      count: items.length,
+      adapters: items,
+      ...(external ? { external } : {}),
+    });
+    return;
+  }
+
+  if (action === "validate" || action === "check") {
+    const targetPath = positionals[1];
+    if (!targetPath) {
+      let results = [];
+      let allOk = true;
+      if (typeof adaptersMod.validateAllAdapters === "function") {
+        const raw = adaptersMod.validateAllAdapters();
+        if (Array.isArray(raw)) {
+          results = raw;
+          allOk = raw.every((r) => Boolean(r && r.ok));
+        } else if (raw && typeof raw === "object") {
+          results = Array.isArray(raw.results)
+            ? raw.results
+            : Array.isArray(raw.adapters)
+              ? raw.adapters
+              : Object.values(raw.byProvider || {});
+          allOk = typeof raw.ok === "boolean" ? raw.ok : results.every((r) => Boolean(r && r.ok));
+        }
+      } else {
+        const rawList = Object.values(adaptersMod.ADAPTERS || {});
+        results = rawList.map((a) => contractMod.validateAdapter(a));
+        allOk = results.every((r) => Boolean(r && r.ok));
+      }
+
+      printJson({
+        ok: allOk,
+        schema_version: contractMod.ADAPTER_SCHEMA_VERSION,
+        count: results.length,
+        results,
+      });
+      if (!allOk) {
+        process.exitCode = EXIT_CODES.PRECONDITION_ERROR;
+      }
+      return;
+    }
+
+    const absPath = path.resolve(targetPath);
+    if (!fs.existsSync(absPath)) {
+      throw new PreconditionError("ADAPTER_FILE_NOT_FOUND", `Adapter file not found: ${absPath}`);
+    }
+    let mod;
+    try {
+      mod = await import(pathToFileURL(absPath).href);
+    } catch (err) {
+      printJson({
+        ok: false,
+        file: absPath,
+        schema_version: contractMod.ADAPTER_SCHEMA_VERSION,
+        errors: [`Failed to import adapter module: ${err?.message || String(err)}`],
+        warnings: [],
+      });
+      process.exitCode = EXIT_CODES.PRECONDITION_ERROR;
+      return;
+    }
+
+    const candidate = extractAdapterExportFromModule(mod);
+    const validation = contractMod.validateAdapter(candidate);
+    printJson({
+      ok: Boolean(validation.ok),
+      file: absPath,
+      schema_version: validation.schemaVersion || contractMod.ADAPTER_SCHEMA_VERSION,
+      provider: validation.provider || candidate?.provider || null,
+      errors: validation.errors || [],
+      warnings: validation.warnings || [],
+      capabilities: validation.capabilities || null,
+    });
+    if (!validation.ok) {
+      process.exitCode = EXIT_CODES.PRECONDITION_ERROR;
+    }
+    return;
+  }
+
+  throw new PreconditionError(
+    "INVALID_ADAPTERS_ACTION",
+    `Unknown adapters subcommand "${action}". Expected "list" or "validate [filePath]".`
+  );
+}
+
+async function cmdSafety(stateDir, positionals, flags) {
+  ensureStateDirs(stateDir);
+  const action = String(positionals[0] || "status").trim().toLowerCase();
+  const safetyMod = await loadSafetyModule();
+  if (!safetyMod) {
+    fail("SAFETY_MODULE_UNAVAILABLE", "Safety policy engine (src/safety/index.mjs) is not installed.");
+  }
+
+  if (action === "status" || action === "show" || action === "get") {
+    const snapshot = safetyMod.getSafetyStatusSnapshot(stateDir);
+    printJson({
+      ok: true,
+      state_dir: stateDir,
+      ...snapshot,
+    });
+    return;
+  }
+
+  if (action === "set") {
+    const mode = String(positionals[1] || flags.mode || "").trim().toLowerCase();
+    if (!VALID_SAFETY_MODES.has(mode)) {
+      throw new PreconditionError(
+        SAFETY_ERROR_CODES.INVALID_SAFETY_MODE,
+        `Usage: web-ai-subagent safety set <safe|turbo> [--accept-risk] (received "${mode || ""}").`
+      );
+    }
+    const acceptRisk = Boolean(flags["accept-risk"]);
+    const ttlMin = flags["ttl-min"] ? Number(flags["ttl-min"]) : null;
+    const ttlMs = ttlMin && Number.isFinite(ttlMin) && ttlMin > 0 ? Math.round(ttlMin * 60 * 1000) : undefined;
+    safetyMod.setSafetyMode(stateDir, {
+      mode,
+      acceptRisk,
+      ttlMs,
+      source: "cli",
+    });
+    const snapshot = safetyMod.getSafetyStatusSnapshot(stateDir);
+    printJson({
+      ok: true,
+      state_dir: stateDir,
+      ...snapshot,
+    });
+    return;
+  }
+
+  throw new PreconditionError(
+    "INVALID_SAFETY_ACTION",
+    `Unknown safety subcommand "${action}". Expected "status" or "set <safe|turbo>".`
+  );
+}
+
+function cmdResume(stateDir, flags) {
+  const provider = validateProvider(flags.provider);
+  const res = resetCircuitBreaker(stateDir, provider);
+  printJson({
+    ok: true,
+    ...res,
+  });
+}
+
+function resolveCompareProviders(flags) {
+  if (flags.all) {
+    return ["gemini", "chatgpt", "deepseek"];
+  }
+  if (typeof flags.providers === "string" && flags.providers.trim()) {
+    const rawList = flags.providers
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const deduped = [];
+    for (const p of rawList) {
+      validateProvider(p);
+      if (!deduped.includes(p)) deduped.push(p);
+    }
+    if (deduped.length === 0) {
+      throw new PreconditionError("INVALID_PROVIDER", "Provide at least one provider in --providers.");
+    }
+    return deduped;
+  }
+  return ["gemini", "chatgpt"];
+}
+
+async function cmdCompare(stateDir, flags) {
+  const targetProviders = resolveCompareProviders(flags);
+  const prompt = resolvePromptFromFlags(flags);
+  const meta = parseMetaJson(flags["meta-json"]);
+  const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
+  const rawFiles = Array.isArray(flags.file) ? flags.file : [];
+  const timeoutSec = flags["timeout-sec"] ? Number(flags["timeout-sec"]) : undefined;
+  const source = flags.source === "workbench" ? "workbench" : "cli";
+  const extra = validateDriverSafetyAndSessionFlags(flags);
+
+  const specs = targetProviders.map((provider) => {
+    const isGem = provider === "gemini";
+    const isDs = provider === "deepseek";
+    const base = normalizeRunSpec(
+      {
+        provider,
+        model: isGem ? (typeof flags.model === "string" && flags.model.trim() ? flags.model.trim() : "hydrogen") : undefined,
+        thinking: isGem || isDs ? (flags.thinking === true ? "" : flags.thinking) : undefined,
+        search: Boolean(flags.search),
+        deepResearch: isDs ? false : Boolean(flags["deep-research"]),
+        task: isGem ? Boolean(flags.task) : false,
+        localBridge: isGem ? flags["local-bridge"] : undefined,
+        onApproval: flags["on-approval"],
+        allowDegraded: Boolean(flags["allow-degraded"]),
+        driver: extra.driver,
+        cdpUrl: extra.cdpUrl,
+        safety: extra.safety,
+        acceptRisk: extra.acceptRisk,
+        headless: extra.headless,
+        session: extra.session,
+        continueLast: extra.continueLast,
+        topic: extra.topic,
+        route: extra.route,
+        downloadArtifacts: extra.downloadArtifacts,
+        files: rawFiles,
+        timeoutSec,
+        source,
+      },
+      { stateDir, isTTY: Boolean(process.stdout.isTTY), extraDirs: allowDirs }
+    );
+    return { ...base, ...extra };
+  });
+
+  ensureStateDirs(stateDir);
+  const startedMs = Date.now();
+
+  const runProvider = async (spec) => {
+    const breaker = getCircuitBreaker(stateDir, spec.provider);
+    if (breaker.state === "OPEN") {
+      const { jobId, state } = createInitialJob(stateDir, {
+        spec,
+        prompt,
+        idempotencyKey: null,
+        meta,
+        status: "blocked_by_circuit",
+        phase: "blocked_by_circuit",
+        error: {
+          code: "CIRCUIT_BREAKER_OPEN",
+          category: "RUNTIME_ERROR",
+          message: `Circuit breaker is OPEN for ${spec.provider} (${breaker.reason || "previous wall"}).`,
+        },
+      });
+      return { ok: false, job_id: jobId, provider: spec.provider, status: "blocked_by_circuit", error: state.error };
+    }
+    const { jobId } = createInitialJob(stateDir, {
+      spec,
+      prompt,
+      idempotencyKey: null,
+      meta,
+      status: "queued",
+      phase: "queued",
+    });
+    const out = await runResearchJob(stateDir, jobId, {
+      wechatAlert: Boolean(flags["wechat-alert"]),
+    });
+    return out;
+  };
+
+  const results = await Promise.all(specs.map((spec) => runProvider(spec)));
+  const elapsedSec = Number(((Date.now() - startedMs) / 1000).toFixed(1));
+
+  const perProvider = {};
+  let anyOk = false;
+  let totalSaved = 0;
+  const allDownloaded = [];
+
+  for (let i = 0; i < targetProviders.length; i += 1) {
+    const p = targetProviders[i];
+    const r = results[i];
+    perProvider[p] = r;
+    if (r && (r.status === "completed" || r.ok)) anyOk = true;
+    totalSaved += Number(r?.saved_usd_est ?? r?.telemetry?.saved_usd_est ?? 0) || 0;
+    if (Array.isArray(r?.downloaded_files)) {
+      for (const f of r.downloaded_files) {
+        allDownloaded.push({ provider: p, job_id: r.job_id || null, ...f });
+      }
+    }
+  }
+  totalSaved = Number(totalSaved.toFixed(4));
+
+  printJson({
+    ok: anyOk,
+    command: "compare",
+    providers: targetProviders,
+    elapsed_sec: elapsedSec,
+    prompt_chars: prompt.length,
+    saved_usd_est: totalSaved,
+    saved_usd_label: formatUsdEst(totalSaved),
+    job_ids: results.map((r) => r?.job_id).filter(Boolean),
+    downloaded_files: allDownloaded,
+    ...perProvider,
+  });
+
+  if (!anyOk) {
+    process.exit(EXIT_CODES.RUNTIME_ERROR);
+  }
+}
+
+async function cmdServe(stateDir, flags) {
+  const host = typeof flags.host === "string" && flags.host.trim() ? flags.host.trim() : "127.0.0.1";
+  if (host !== "127.0.0.1") {
+    throw new PreconditionError(
+      "INVALID_HOST",
+      `Web workbench must bind strictly to 127.0.0.1 for local security (received "${host}").`
+    );
+  }
+  const port = flags.port !== undefined && flags.port !== true ? Number(flags.port) : 3858;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new PreconditionError("INVALID_PORT", `Invalid --port "${flags.port}". Expected integer 0-65535.`);
+  }
+  const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
+
+  ensureStateDirs(stateDir);
+  const { createWebServer } = await import("../src/web-server.mjs");
+  const server = createWebServer({ stateDir, host, port, allowDirs });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.removeListener("error", reject);
+      const addr = server.address();
+      const actualPort = typeof addr === "object" && addr ? addr.port : port;
+      const shutdown = () => {
+        server.close(() => resolve());
+        setTimeout(() => process.exit(0), 1500).unref();
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+
+      printJson({
+        ok: true,
+        url: `http://${host}:${actualPort}/`,
+        host,
+        port: actualPort,
+        state_dir: stateDir,
+        allowed_roots: getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs }),
+        pid: process.pid,
+      });
+    });
+  });
+}
+
+function checkExecutable(filePath) {
+  if (!filePath) return { path: null, exists: false, executable: false };
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return { path: filePath, exists: true, executable: true };
+  } catch {
+    return { path: filePath, exists: fs.existsSync(filePath), executable: false };
+  }
+}
+
+function resolveStagingDirPath(stateDir) {
+  if (typeof lockStore.getStagingDir === "function") {
+    return lockStore.getStagingDir(stateDir);
+  }
+  return path.join(stateDir, "staging");
+}
+
+function inspectStagingStats(stateDir) {
+  const stagingDir = resolveStagingDirPath(stateDir);
+  if (!fs.existsSync(stagingDir)) {
+    return { path: stagingDir, exists: false, entries: 0, file_count: 0, total_bytes: 0 };
+  }
+  let entries = 0;
+  let fileCount = 0;
+  let totalBytes = 0;
+
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      try {
+        if (ent.isDirectory()) {
+          walk(full);
+        } else if (ent.isFile()) {
+          fileCount += 1;
+          totalBytes += fs.statSync(full).size;
+        }
+      } catch {
+        // ignore transient file races
+      }
+    }
+  };
+
+  try {
+    const top = fs.readdirSync(stagingDir, { withFileTypes: true });
+    entries = top.length;
+    walk(stagingDir);
+  } catch {
+    // ignore
+  }
+  return { path: stagingDir, exists: true, entries, file_count: fileCount, total_bytes: totalBytes };
+}
+
+function fallbackCleanupStaleStaging(stateDir, maxAgeMs = 0) {
+  const stagingDir = resolveStagingDirPath(stateDir);
+  if (!fs.existsSync(stagingDir)) {
+    return { removed: 0, kept: 0 };
+  }
+  const activeUploadIds = new Set();
+  const activeStatuses = new Set([...ACTIVE_STATUSES, "waiting_human"]);
+  for (const job of listJobs(stateDir, 200)) {
+    if (!activeStatuses.has(job.status)) continue;
+    if (Array.isArray(job.upload_ids)) {
+      for (const id of job.upload_ids) activeUploadIds.add(String(id));
+    }
+    if (Array.isArray(job.files)) {
+      for (const f of job.files) {
+        if (typeof f !== "string") continue;
+        const rel = path.relative(stagingDir, f);
+        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          activeUploadIds.add(rel.split(path.sep)[0]);
+        }
+      }
+    }
+  }
+
+  let removed = 0;
+  let kept = 0;
+  const now = Date.now();
+  for (const ent of fs.readdirSync(stagingDir, { withFileTypes: true })) {
+    const full = path.join(stagingDir, ent.name);
+    if (activeUploadIds.has(ent.name)) {
+      kept += 1;
+      continue;
+    }
+    try {
+      const stat = fs.statSync(full);
+      if (maxAgeMs > 0 && now - stat.mtimeMs < maxAgeMs) {
+        kept += 1;
+        continue;
+      }
+      fs.rmSync(full, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      kept += 1;
+    }
+  }
+  return { removed, kept };
+}
+
+function cleanDeadPidStaleLocks(stateDir) {
+  const locks = inspectLocks(stateDir);
+  const removed = [];
+  for (const lock of locks) {
+    if (!lock.alive) {
+      let ok = false;
+      try {
+        ok = releaseProviderLock(stateDir, lock.provider, lock.job_id || undefined);
+      } catch {
+        ok = false;
+      }
+      if (!ok && lock.path && fs.existsSync(lock.path)) {
+        try {
+          fs.unlinkSync(lock.path);
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok) {
+        removed.push({
+          provider: lock.provider,
+          job_id: lock.job_id,
+          pid: lock.pid,
+          path: lock.path,
+        });
+      }
+    }
+  }
+  return removed;
+}
+
+async function cmdDoctor(stateDir, flags = {}) {
+  let stateDirWritable = false;
+  let stateDirError = null;
+  try {
+    ensureStateDirs(stateDir);
+    const probe = path.join(stateDir, "tmp", `.doctor-${process.pid}`);
+    fs.writeFileSync(probe, "ok", "utf8");
+    fs.unlinkSync(probe);
+    stateDirWritable = true;
+  } catch (err) {
+    stateDirError = String(err);
+  }
+
+  let cleaned = null;
+  if (flags.clean && stateDirWritable) {
+    const stagingClean =
+      typeof lockStore.cleanupStaleStaging === "function"
+        ? lockStore.cleanupStaleStaging(stateDir, 0)
+        : fallbackCleanupStaleStaging(stateDir, 0);
+    const staleLocksRemoved = cleanDeadPidStaleLocks(stateDir);
+    cleaned = {
+      staging: stagingClean,
+      stale_locks_removed: staleLocksRemoved,
+    };
+  }
+
+  const egoBrowser = checkExecutable(resolveEgoBrowserBin());
+  const handoffAlert = checkExecutable(resolveHandoffAlertBin());
+  const staging = stateDirWritable
+    ? inspectStagingStats(stateDir)
+    : { path: resolveStagingDirPath(stateDir), exists: false, entries: 0, file_count: 0, total_bytes: 0 };
+  const locks = stateDirWritable ? inspectLocks(stateDir) : [];
+  const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
+  const allowedRoots = getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs });
+  const circuitBreakers = {
+    gemini: getCircuitBreaker(stateDir, "gemini"),
+    chatgpt: getCircuitBreaker(stateDir, "chatgpt"),
+    deepseek: getCircuitBreaker(stateDir, "deepseek"),
+  };
+
+  let safety = null;
+  const safetyMod = await loadSafetyModule();
+  if (safetyMod && stateDirWritable) {
+    try {
+      safety = safetyMod.getSafetyStatusSnapshot(stateDir);
+    } catch {
+      safety = null;
+    }
+  }
+
+  let drivers = null;
+  const resolverMod = await loadDriverResolverModule();
+  if (resolverMod && typeof resolverMod.probeAvailableDrivers === "function") {
+    try {
+      const driverOpts = normalizeDriverOptions({
+        driver: flags.driver === true ? undefined : flags.driver,
+        cdpUrl: flags["cdp-url"] === true ? undefined : flags["cdp-url"],
+      });
+      drivers = await resolverMod.probeAvailableDrivers(driverOpts);
+    } catch {
+      drivers = null;
+    }
+  }
+
+  let stateAnchor = null;
+  const pathsMod = await loadPathsModule();
+  if (pathsMod && typeof pathsMod.readExternalStateAnchor === "function") {
+    try {
+      stateAnchor = pathsMod.readExternalStateAnchor();
+    } catch {
+      stateAnchor = null;
+    }
+  }
+
+  const statsSummary = stateDirWritable ? summarizeTelemetryLedger(stateDir, { scope: "all_time" }) : null;
+  const anyDriverReady = Boolean(egoBrowser.executable || drivers?.ego?.available || drivers?.cdp?.available);
+  const ok = Boolean(anyDriverReady && stateDirWritable);
+  const pkg = readPackageMeta();
+
+  const report = {
+    ok,
+    package: pkg.name,
+    version: pkg.version,
+    node_version: process.version,
+    state_dir: {
+      path: stateDir,
+      writable: stateDirWritable,
+      anchor: stateAnchor,
+      error: stateDirError,
+    },
+    staging,
+    allowed_roots: allowedRoots,
+    ego_browser: egoBrowser,
+    ego_handoff_alert: handoffAlert,
+    drivers,
+    safety,
+    locks,
+    circuit_breakers: circuitBreakers,
+    telemetry_savings: statsSummary
+      ? {
+          today_runs: statsSummary.today.runs,
+          today_saved_usd_est: statsSummary.today.saved_usd_est,
+          today_label: formatUsdEst(statsSummary.today.saved_usd_est),
+          all_time_runs: statsSummary.all_time.runs,
+          all_time_saved_usd_est: statsSummary.all_time.saved_usd_est,
+          all_time_label: formatUsdEst(statsSummary.all_time.saved_usd_est),
+        }
+      : null,
+  };
+  if (cleaned) {
+    report.cleaned = cleaned;
+  }
+  printJson(report);
+}
+
+async function main() {
+  const { command, positionals, flags } = parseArgs(process.argv.slice(2));
+  if (flags.version || command === "version") {
+    const pkg = readPackageMeta();
+    if (flags.json) {
+      printJson({ ok: true, name: pkg.name, version: pkg.version, node_version: process.version });
+    } else {
+      process.stdout.write(`${pkg.name} v${pkg.version}\n`);
+    }
+    return;
+  }
+
+  if (flags.help || command === "help") {
+    printHelp();
+    return;
+  }
+
+  const stateDir = resolveStateDir(typeof flags["state-dir"] === "string" ? flags["state-dir"] : undefined);
+
+  switch (command) {
+    case "submit":
+      await cmdSubmit(stateDir, flags);
+      break;
+    case "run":
+      await cmdRun(stateDir, flags);
+      break;
+    case "compare":
+      await cmdCompare(stateDir, flags);
+      break;
+    case "sessions":
+      await cmdSessions(stateDir, positionals, flags);
+      break;
+    case "adapters":
+      await cmdAdapters(positionals, flags);
+      break;
+    case "safety":
+      await cmdSafety(stateDir, positionals, flags);
+      break;
+    case "stats":
+      cmdStats(stateDir);
+      break;
+    case "ui":
+    case "serve":
+      await cmdServe(stateDir, flags);
+      break;
+    case "watch":
+      await cmdWatch(stateDir, positionals, flags);
+      break;
+    case "status":
+      cmdStatus(stateDir, positionals);
+      break;
+    case "result":
+      cmdResult(stateDir, positionals);
+      break;
+    case "list":
+      cmdList(stateDir, flags);
+      break;
+    case "resume":
+      cmdResume(stateDir, flags);
+      break;
+    case "doctor":
+      await cmdDoctor(stateDir, flags);
+      break;
+    default:
+      fail("UNKNOWN_COMMAND", `Unknown subcommand: ${command}. Run "web-ai-subagent --help".`);
+  }
+}
+
+main().catch((err) => {
+  if (err instanceof PreconditionError || err?.category === "PRECONDITION_ERROR") {
+    failPrecondition(err);
+  }
+  fail("UNHANDLED_ERROR", err && err.message ? err.message : String(err));
+});
