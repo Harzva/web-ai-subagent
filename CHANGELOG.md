@@ -2,6 +2,16 @@
 
 All notable changes to `web-ai-subagent` are documented in this file.
 
+## [2.3.0] - 2026-12-09
+
+### Added
+- **Bidirectional Whitelisted Local Skill & Tool-Call Loop (`--tools none|readonly|all|<csv>`)**:
+  - Host-authoritative multi-hop tool loop (`src/tools/loop.mjs`, `web-ai-tool-call/v1` wire format) with warm-tab reuse, strict DOM stale-turn barriers, rotated 16-hex `hop_nonce`, fail-closed protocol checks, duplicate SHA-256 loop breaker, and honest per-hop `rate-ledger.json` debiting + elapsed-aware intra-hop pacing.
+  - **Two-Stage Security Firewall (`src/tools/sandbox.mjs`, `src/tools/redactor.mjs`, `src/tools/schema.mjs`)**: `realpathSync` workspace confinement (rejecting `/` and `$HOME`), exact pre-read credential denylist (`.env*`, `.ssh/`, `.aws/`, `*.pem`, etc.), `O_NOFOLLOW | O_NONBLOCK` FIFO/binary guards, post-read secret redaction (including unclosed/chunk-split PEM keys), `16 KiB` payload cap, and surgical output defanging.
+  - **Built-in Tools & Opt-In Skill/CLI Bridge (`src/tools/builtin-fs.mjs`, `src/tools/skills.mjs`, `src/tools/bridge.mjs`, `src/tools/registry.mjs`)**: `fs_list`, `fs_read`, `fs_grep`, zero-by-default `skill_list`/`skill_read` (`--allow-skill`), probed presets (`skill_markitdown`, `skill_aihot`), and `tool-bridge.json` CLI bridge (`shell: false`, minimal scrubbed env, never auto-loaded from `--workspace`).
+  - **Immediate-Release `WAITING_HUMAN` 3-Way Approval Gate (`src/tools/approvals.mjs`)**: Non-read tools (`write`/`exec`) never auto-run even in Turbo; immediately releases browser tab & provider lock (`0s` hold), supports atomic CAS `approve`/`deny`/`abort` with TOCTOU `base_file_hashes` re-verification across CLI (`approve <jobId> <callId> --yes|--no|--abort`), CSRF-hardened `:3858` `POST /api/jobs/:id/approvals/:callId` Approval Card, and MCP `web_ai_approve_tool_call`.
+  - New `web-ai-subagent tools list` CLI command, `GET /api/tools`, `./tools` package export, and `docs/TOOL-BRIDGE.md`.
+
 ## [2.2.0] - 2026-12-09
 
 ### Added

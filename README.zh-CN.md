@@ -14,7 +14,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-8b5cf6?style=flat-square)](./bin/mcp.mjs)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-f59e0b?style=flat-square)](./SKILL.md)
 
-零外部依赖 · 默认 Ego Lite + Node 22 CDP · 多轮续聊与摘要自动路由 · 沙箱产出自动下载 · 安全/狂暴双档护栏 · DevSpace 省钱遥测
+零外部依赖 · 默认 Ego Lite + Node 22 CDP · 双向白名单本地技能/工具桥接 · 多轮续聊与摘要自动路由 · 沙箱产出自动下载 · 安全/狂暴双档护栏 · DevSpace 省钱遥测
 
 </div>
 
@@ -60,6 +60,7 @@
 | 🖥️ **本地流式工作台** (`:3858`) | ✅ | Linear/Raycast 极简三栏界面：SSE 实时流、三端并行、会话目录续聊、产出下载交接、狂暴模式倒计时弹窗 | [`src/web-server.mjs`](./src/web-server.mjs) |
 | 🪪 **可嵌入 SSE 卡片** (`/embed/card`) | ✅ | 带作用域 Token 的实时进度与 DevSpace 遥测内嵌卡片 | [`src/embed-card.html`](./src/embed-card.html) |
 | 📐 **ChatAgent 适配器协议 v1** | ✅ | 标准化 `defineAdapter` 契约、开箱模板、`WEB_AI_ADAPTERS_DIR` 外部加载与 CLI 校验器 | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
+| 🔧 **双向本地技能与工具桥接** | ✅ | 默认关闭（`--tools none`）、宿主仲裁多跳 `web-ai-tool-call/v1`、双阶段敏感信息防火墙与 `WAITING_HUMAN` 人工审批门禁 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 
 ---
 
@@ -125,6 +126,37 @@ web-ai-subagent run \
   --file ./diagram.png \
   --stream \
   --prompt "综合分析两个附件并指出潜在风险。"
+```
+
+---
+
+## 🔧 双向白名单本地技能与工具桥接（`--tools`）
+
+默认关闭（`--tools none`），按需开启后可让网页版 Gemini、ChatGPT 与 DeepSeek 在**宿主绝对控制**下多跳读取受限 `--workspace` 目录、已显式放行的本地 Skill（`--allow-skill`）以及探测就绪的白名单 CLI 桥接器；全程经过**双阶段敏感信息防火墙**，且所有非只读操作强制走**即刻释放浏览器与互斥锁的 `WAITING_HUMAN` 审批门禁**：
+
+| 本地工具 / 桥接器 | 风险等级 | 状态 | 安全保障 | 文档 |
+| :--- | :---: | :---: | :--- | :--- |
+| 📂 **`fs_list` / `fs_read` / `fs_grep`** | `read` | ✅ | `realpathSync` 工作区围栏（硬拒绝 `/` 与 `$HOME`）、预读凭据黑名单（`.env*`/`.ssh/`/`*.pem`）、FIFO/二进制拦截、读后敏感脱敏与 `16 KiB` 上限 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 🧩 **`skill_list` / `skill_read`** | `read` | ✅ | 默认零暴露；仅允许读取 `--allow-skill` 白名单内的 `SKILL.md` 与 `references/**` 并经脱敏器清洗 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 📄 **`skill_markitdown` / `skill_aihot`** | `read` | ✅ | 仅在宿主机实测探测可用时才暴露的内置只读预设；`shell: false`、最小清洗环境变量、禁止 URL | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| ⚙️ **自定义 `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | 仅从 `--tool-config` 或 `~/.config/web-ai-subagent/tool-bridge.json` 加载（绝不从 `--workspace` 自动加载）；缺省风险级别为 `exec` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 🛑 **`WAITING_HUMAN` 人工审批门禁** | `write` \| `exec` | ✅ | 即使在狂暴模式下也绝不自动执行；立即释放标签页与互斥锁（0 秒占锁）；原子 CAS `--yes`/`--no`/`--abort` 并复核 TOCTOU 文件哈希 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+
+```bash
+# 查看当前启用的内置与探测就绪工具
+web-ai-subagent tools list --tools readonly --workspace ./my-repo --json
+
+# 开启热标签页多跳只读工作区检索
+web-ai-subagent run \
+  --provider deepseek \
+  --tools readonly \
+  --workspace ./my-repo \
+  --max-tool-hops 4 \
+  --stream-text \
+  --prompt "检查 package.json 和 src/index.mjs 并说明模块导出结构。"
+
+# 审批、拒绝或中止 WAITING_HUMAN 挂起的非只读工具调用
+web-ai-subagent approve <jobId> <callId> --yes|--no|--abort
 ```
 
 ---

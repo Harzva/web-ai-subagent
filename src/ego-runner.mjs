@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import {
   getAdapter as getRegisteredAdapter,
@@ -47,6 +48,12 @@ import {
   ensureSafeDownloadPath,
   listJobDownloads,
 } from "./artifacts/index.mjs";
+import {
+  JOB_STATE_SCHEMA_VERSION,
+  prepareToolLoopSession,
+  serializeToolLoopState,
+  parkJobForApproval,
+} from "./tools/loop.mjs";
 import {
   TERMINAL_STATUSES,
   ensureStateDirs,
@@ -355,6 +362,7 @@ const fs = await import("node:fs");
 const path = await import("node:path");
 const crypto = await import("node:crypto");
 const childProcess = await import("node:child_process");
+const urlMod = await import("node:url");
 
 const CONFIG_PATH = ${absConfigPath};
 const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
@@ -376,6 +384,7 @@ const {
   resumedSession = null,
   downloadArtifacts = true,
   downloadsDir = null,
+  toolLoop = null,
   profile = {},
   prompt,
   adapter,
@@ -407,6 +416,29 @@ const PRECONDITION_CODES = new Set([
   "QUOTA_EXCEEDED",
   "TURBO_RISK_ACK_REQUIRED",
   "PATH_SANDBOX_BLOCKED",
+  "INVALID_TOOLS_MODE",
+  "MISSING_WORKSPACE",
+  "FORBIDDEN_WORKSPACE_ROOT",
+  "INVALID_MAX_TOOL_HOPS",
+  "APPROVAL_NOT_FOUND",
+  "APPROVAL_CONFLICT",
+  "INVALID_APPROVAL_DECISION",
+  "ABORTED_BY_HUMAN",
+  "TOCTOU_HASH_MISMATCH",
+  "ERR_TOOL_LOOP_DETECTED",
+  "TOOL_PROTOCOL_ERROR",
+  "TOOL_HOPS_EXCEEDED",
+  "UNCLOSED_TOOL_FENCE",
+  "MULTIPLE_TOOL_CALLS",
+  "MALFORMED_TOOL_JSON",
+  "INVALID_TOOL_ENVELOPE",
+  "INVALID_TOOL_SCHEMA",
+  "MISSING_CALL_ID",
+  "MISSING_TOOL_NAME",
+  "MISSING_HOP_NONCE",
+  "STALE_OR_MISMATCHED_NONCE",
+  "DUPLICATE_CALL_ID",
+  "INVALID_TOOL_ARGS",
 ]);
 
 function exitRunner(code = 0) {
@@ -3163,560 +3195,555 @@ try {
     throw makeRuntimeError("COMPOSER_LOST_AFTER_MODE_TOGGLE", "Composer disappeared after mode/model/upload setup");
   }
 
-  // Anchor baseline turns BEFORE submitting
-  const baseline = await inspectConversationState(0);
-  const baselineTurns = baseline.turnCount;
-  appendEvent("BASELINE_ANCHORED", { baseline_turns: baselineTurns, mode, provider });
-
-  // === STEP 5: Insert prompt & verified submit ===
-  updatePhase("submitting", "entering_prompt");
-  await clearComposerDraftIfNeeded(composer);
-  await clickResolved(composer, "focus composer");
-  await page.waitForTimeout(200);
-  await page.keyboard.insertText(prompt);
-  await page.waitForTimeout(800);
-
-  const preSubmitUrl = await page.url().catch(() => "");
-  const checkSubmitted = async () => {
-    const draft = await readComposerDraft();
-    const snap = await inspectConversationState(baselineTurns);
-    const curUrl = await page.url().catch(() => "");
-    const started = snap.turnCount > baselineTurns || snap.stopVisible || snap.progressVisible || snap.taskStepLoading || curUrl !== preSubmitUrl;
-    return Boolean(!draft.stillHasText || started);
-  };
-  const waitForSubmitConfirmation = async (maxMs = 2500) => {
-    const waitUntil = Date.now() + maxMs;
-    while (Date.now() < waitUntil) {
-      if (await checkSubmitted()) return true;
-      await page.waitForTimeout(350);
-    }
-    return await checkSubmitted();
-  };
-
-  let submitVia = null;
-  let confirmed = false;
-
-  // Wait for enabled sendBtn before Attempt 1 (ChatGPT/Gemini may finish background file upload for 3-5s after chip appears)
-  const sendReadyWaitMs = Array.isArray(files) && files.length > 0 ? 15_000 : 3_000;
-  const sendReadyDeadline = Math.min(hardDeadlineMs, Date.now() + sendReadyWaitMs);
-  let sendBtn = { found: false };
-  while (Date.now() < sendReadyDeadline) {
-    sendBtn = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
-    if (sendBtn.found) break;
-    await page.waitForTimeout(300);
+  function computeLocalTurnDigest(text) {
+    const norm = String(text || "").trim();
+    if (!norm) return "";
+    return crypto.createHash("sha256").update(norm, "utf8").digest("hex").slice(0, 24);
   }
 
-  // Attempt 1: Mouse click on freshly settled send button
-  if (sendBtn.found) {
-    await page.waitForTimeout(150);
-    sendBtn = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
-    if (sendBtn.found) {
-      await clickResolved(sendBtn, "submit prompt");
-      if (await waitForSubmitConfirmation(2500)) {
-        submitVia = sendBtn.id + ":mouse_click";
-        confirmed = true;
+  function pickTurnMarkdown(ext) {
+    const capText = ext?.clipboardCapture?.ok && typeof ext.clipboardCapture.text === "string"
+      ? ext.clipboardCapture.text.trim()
+      : "";
+    const domMd = String(ext?.domMarkdown || "").trim();
+    const inner = String(ext?.turnInnerText || "").trim();
+    if (capText && (capText.length >= Math.max(2, Math.floor((inner.length || 0) * 0.35)) || !domMd)) {
+      return capText;
+    }
+    return domMd || inner || capText;
+  }
+
+  async function submitAndWaitForTurn(turnPrompt, turnOpts = {}) {
+    const isFollowUpHop = Boolean(turnOpts.isFollowUpHop);
+    const prevLastTurnDigest = String(turnOpts.prevLastTurnDigest || "");
+    const hopLabel = Number.isInteger(turnOpts.hopIndex) ? turnOpts.hopIndex : 0;
+
+    if (isFollowUpHop) {
+      composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+      if (!composer.found) {
+        throw makeRuntimeError("COMPOSER_NOT_FOUND", "Composer not found before follow-up tool hop " + hopLabel);
       }
     }
-  }
 
-  // Attempt 2: DOM .click() on send button
-  if (!confirmed) {
-    const domRes = await domClickFirst(adapter.selectors.sendBtn, { requireEnabled: true });
-    if (domRes.clicked && (await waitForSubmitConfirmation(2500))) {
-      submitVia = domRes.id + ":dom_click";
-      confirmed = true;
-    }
-  }
-
-  // Gemini Model-Picker Rehydrate Recovery (only when safe without losing uploaded files or task state)
-  if (!confirmed && provider === "gemini" && (!Array.isArray(files) || files.length === 0)) {
-    const desiredModel = requestedModel || activeModelLabel || "neon";
-    const tempModel = /auto|自动/i.test(String(desiredModel)) ? "hydrogen" : "auto";
-    appendEvent("GEMINI_SUBMIT_RECOVERY_START", {
-      desired_model: desiredModel,
-      temp_model: tempModel,
+    // Anchor baseline turns BEFORE submitting
+    const baseline = await inspectConversationState(0);
+    const baselineTurns = baseline.turnCount;
+    appendEvent("BASELINE_ANCHORED", {
+      baseline_turns: baselineTurns,
+      mode,
+      provider,
+      hop: hopLabel,
+      is_follow_up_hop: isFollowUpHop,
     });
-    const clearedForRecovery = await clearComposerDraftIfNeeded(composer);
-    if (clearedForRecovery) {
-      await page.waitForTimeout(450);
-    }
-    await selectRequestedModel(tempModel);
-    activeModelLabel = await selectRequestedModel(desiredModel);
-    if (thinking) {
-      await selectRequestedThinking(thinking, activeModelLabel);
-    }
-    if (mode !== "standard") {
-      await activateRequestedMode();
-    }
-    composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
-    if (!composer.found) {
-      throw makeRuntimeError("COMPOSER_LOST_AFTER_RECOVERY", "Composer not found after Gemini submit recovery");
-    }
+
+    // === STEP 5: Insert prompt & verified submit ===
+    updatePhase("submitting", isFollowUpHop ? "entering_tool_hop_prompt" : "entering_prompt");
     await clearComposerDraftIfNeeded(composer);
-    await clickResolved(composer, "focus composer after recovery");
+    await clickResolved(composer, "focus composer");
     await page.waitForTimeout(200);
-    await page.keyboard.insertText(prompt);
+    await page.keyboard.insertText(turnPrompt);
     await page.waitForTimeout(800);
 
-    let sendBtnRec = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
-    if (sendBtnRec.found) {
+    const preSubmitUrl = await page.url().catch(() => "");
+    const checkSubmitted = async () => {
+      const draft = await readComposerDraft();
+      const snap = await inspectConversationState(baselineTurns);
+      const curUrl = await page.url().catch(() => "");
+      const started = snap.turnCount > baselineTurns || snap.stopVisible || snap.progressVisible || snap.taskStepLoading || curUrl !== preSubmitUrl;
+      return Boolean(!draft.stillHasText || started);
+    };
+    const waitForSubmitConfirmation = async (maxMs = 2500) => {
+      const waitUntil = Date.now() + maxMs;
+      while (Date.now() < waitUntil) {
+        if (await checkSubmitted()) return true;
+        await page.waitForTimeout(350);
+      }
+      return await checkSubmitted();
+    };
+
+    let submitVia = null;
+    let confirmed = false;
+
+    // Wait for enabled sendBtn before Attempt 1 (ChatGPT/Gemini may finish background file upload for 3-5s after chip appears)
+    const sendReadyWaitMs = !isFollowUpHop && Array.isArray(files) && files.length > 0 ? 15_000 : 3_000;
+    const sendReadyDeadline = Math.min(hardDeadlineMs, Date.now() + sendReadyWaitMs);
+    let sendBtn = { found: false };
+    while (Date.now() < sendReadyDeadline) {
+      sendBtn = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
+      if (sendBtn.found) break;
+      await page.waitForTimeout(300);
+    }
+
+    // Attempt 1: Mouse click on freshly settled send button
+    if (sendBtn.found) {
       await page.waitForTimeout(150);
-      sendBtnRec = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
-      if (sendBtnRec.found) {
-        await clickResolved(sendBtnRec, "submit prompt after model recovery");
-        if (await waitForSubmitConfirmation(3000)) {
+      sendBtn = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
+      if (sendBtn.found) {
+        await clickResolved(sendBtn, "submit prompt");
+        if (await waitForSubmitConfirmation(2500)) {
+          submitVia = sendBtn.id + ":mouse_click";
           confirmed = true;
-          submitVia = "gemini_rehydrate_recovery:" + sendBtnRec.id;
         }
       }
     }
+
+    // Attempt 2: DOM .click() on send button
     if (!confirmed) {
-      const domResRec = await domClickFirst(adapter.selectors.sendBtn, { requireEnabled: true });
-      if (domResRec.clicked && (await waitForSubmitConfirmation(3000))) {
+      const domRes = await domClickFirst(adapter.selectors.sendBtn, { requireEnabled: true });
+      if (domRes.clicked && (await waitForSubmitConfirmation(2500))) {
+        submitVia = domRes.id + ":dom_click";
         confirmed = true;
-        submitVia = "gemini_rehydrate_recovery:" + domResRec.id;
       }
     }
-    if (confirmed) {
-      appendEvent("GEMINI_SUBMIT_RECOVERY_OK", {
+
+    // Gemini Model-Picker Rehydrate Recovery (first turn only, when safe without losing uploaded files or task state)
+    if (!confirmed && !isFollowUpHop && provider === "gemini" && (!Array.isArray(files) || files.length === 0)) {
+      const desiredModel = requestedModel || activeModelLabel || "neon";
+      const tempModel = /auto|自动/i.test(String(desiredModel)) ? "hydrogen" : "auto";
+      appendEvent("GEMINI_SUBMIT_RECOVERY_START", {
         desired_model: desiredModel,
-        active_model: activeModelLabel,
-        via: submitVia,
+        temp_model: tempModel,
+      });
+      const clearedForRecovery = await clearComposerDraftIfNeeded(composer);
+      if (clearedForRecovery) {
+        await page.waitForTimeout(450);
+      }
+      await selectRequestedModel(tempModel);
+      activeModelLabel = await selectRequestedModel(desiredModel);
+      if (thinking) {
+        await selectRequestedThinking(thinking, activeModelLabel);
+      }
+      if (mode !== "standard") {
+        await activateRequestedMode();
+      }
+      composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+      if (!composer.found) {
+        throw makeRuntimeError("COMPOSER_LOST_AFTER_RECOVERY", "Composer not found after Gemini submit recovery");
+      }
+      await clearComposerDraftIfNeeded(composer);
+      await clickResolved(composer, "focus composer after recovery");
+      await page.waitForTimeout(200);
+      await page.keyboard.insertText(turnPrompt);
+      await page.waitForTimeout(800);
+
+      let sendBtnRec = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
+      if (sendBtnRec.found) {
+        await page.waitForTimeout(150);
+        sendBtnRec = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: true, scrollIntoView: true });
+        if (sendBtnRec.found) {
+          await clickResolved(sendBtnRec, "submit prompt after model recovery");
+          if (await waitForSubmitConfirmation(3000)) {
+            confirmed = true;
+            submitVia = "gemini_rehydrate_recovery:" + sendBtnRec.id;
+          }
+        }
+      }
+      if (!confirmed) {
+        const domResRec = await domClickFirst(adapter.selectors.sendBtn, { requireEnabled: true });
+        if (domResRec.clicked && (await waitForSubmitConfirmation(3000))) {
+          confirmed = true;
+          submitVia = "gemini_rehydrate_recovery:" + domResRec.id;
+        }
+      }
+      if (confirmed) {
+        appendEvent("GEMINI_SUBMIT_RECOVERY_OK", {
+          desired_model: desiredModel,
+          active_model: activeModelLabel,
+          via: submitVia,
+        });
+      }
+    }
+
+    // Attempt 3: Refocus composer + Enter
+    if (!confirmed) {
+      const composerRetry = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+      if (composerRetry.found) {
+        await page.evaluate(({ composerCandidates }) => {
+          const isVis = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          for (const c of composerCandidates || []) {
+            const el = Array.from(document.querySelectorAll(c.css)).find(isVis);
+            if (el) { el.focus(); break; }
+          }
+        }, { composerCandidates: adapter.selectors.composer });
+        await clickResolved(composerRetry, "refocus composer for enter submit");
+        await page.waitForTimeout(150);
+      }
+      await page.keyboard.press("Enter");
+      if (await waitForSubmitConfirmation(2500)) {
+        submitVia = "keyboard_enter";
+        confirmed = true;
+      }
+    }
+
+    // Attempt 4: Refocus composer + Meta+Enter
+    if (!confirmed) {
+      const composerRetry2 = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+      if (composerRetry2.found) {
+        await clickResolved(composerRetry2, "refocus composer for meta+enter submit");
+        await page.waitForTimeout(150);
+      }
+      await page.keyboard.press("Meta+Enter");
+      if (await waitForSubmitConfirmation(2500)) {
+        submitVia = "keyboard_meta_enter";
+        confirmed = true;
+      }
+    }
+
+    if (!confirmed) {
+      const submitFailPng = path.join(debugDir, "submit-failed.png");
+      await page.screenshot({ path: submitFailPng }).catch(() => {});
+      const diagDraft = await readComposerDraft();
+      const diagSend = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: false });
+      appendEvent("SUBMIT_FAILED", {
+        composer: diagDraft,
+        send_btn: diagSend,
+        screenshot: submitFailPng,
+        hop: hopLabel,
+      });
+      throw makeRuntimeError("SUBMIT_FAILED", "Prompt remained unsent after mouse click, DOM click, Enter, and Meta+Enter");
+    }
+
+    appendEvent("PROMPT_SUBMITTED", {
+      prompt_chars: turnPrompt.length,
+      via: submitVia,
+      confirmed: true,
+      model_active: activeModelLabel,
+      thinking_active: observedThinkingActive,
+      file_count: !isFollowUpHop && Array.isArray(files) ? files.length : 0,
+      hop: hopLabel,
+    });
+    if (typeof turnOpts.onSubmitted === "function") {
+      turnOpts.onSubmitted();
+    }
+
+    // --- State Machine with RUN_PROFILES Dual-Clock Timeouts & Approval Parking ---
+    const pollIntervalMs = Number(profile.pollMs) || (mode === "deep_research" ? 1500 : 350);
+    const requiredStableTicks = Number(profile.stabilizeTicks) || (mode === "task" ? 10 : 6);
+    const stabilizeSec =
+      Number(profile.stabilizeSec) ||
+      (mode === "deep_research"
+        ? adapter.timing.stabilizeSecDeepResearch
+        : mode === "task"
+          ? (adapter.timing.stabilizeSecTask || 3.5)
+          : mode === "search"
+            ? adapter.timing.stabilizeSecSearch
+            : adapter.timing.stabilizeSecStandard);
+    const minChars = adapter.timing.minChars || 12;
+
+    if (mode === "deep_research" && !isFollowUpHop) {
+      updatePhase("awaiting_plan", "awaiting_plan");
+      appendEvent("AWAITING_PLAN", { plan_wait_sec: adapter.timing.planWaitSec });
+      const planDeadline = Math.min(hardDeadlineMs, Date.now() + (adapter.timing.planWaitSec || 90) * 1000);
+      let enteredResearching = false;
+      let clarifyStableSince = null;
+      let clarifyLastSample = "";
+
+      while (Date.now() < planDeadline) {
+        const wall = await detectWall(false);
+        if (wall.hit) {
+          await handleNeedsHuman(wall.reason, wall.detail);
+          exitRunner(0);
+        }
+        const planBtn = await resolveElement("planConfirmBtn", adapter.selectors.planConfirmBtn, { requireEnabled: true, scrollIntoView: true });
+        if (planBtn.found) {
+          await clickResolved(planBtn, "confirm deep research plan");
+          appendEvent("PLAN_CONFIRMED", { button_id: planBtn.id, text: planBtn.text });
+          enteredResearching = true;
+          await page.waitForTimeout(1500);
+          break;
+        }
+        const snap = await inspectConversationState(baselineTurns);
+        if (snap.progressVisible && snap.turnCount > baselineTurns) {
+          appendEvent("AUTO_RESEARCH_STARTED", { progress_text: snap.progressText });
+          enteredResearching = true;
+          break;
+        }
+        if (snap.turnCount > baselineTurns && snap.charCount >= 10 && !snap.stopVisible && !snap.progressVisible && snap.actionBarVisible) {
+          if (snap.textSample === clarifyLastSample) {
+            if (clarifyStableSince && Date.now() - clarifyStableSince >= 6000) {
+              await handleNeedsHuman("deep_research_clarification", {
+                preview: snap.textSample.slice(0, 200),
+              });
+              exitRunner(0);
+            }
+          } else {
+            clarifyLastSample = snap.textSample;
+            clarifyStableSince = Date.now();
+          }
+        } else {
+          clarifyStableSince = null;
+        }
+        await page.waitForTimeout(1500);
+      }
+
+      if (!enteredResearching) {
+        appendEvent("PLAN_WAIT_ELAPSED_CONTINUING", { reason: "proceeding_to_researching_monitor" });
+      }
+
+      updatePhase("researching", "researching");
+      appendEvent("RESEARCHING", { stabilize_sec: stabilizeSec });
+    } else {
+      updatePhase("streaming", "streaming");
+      appendEvent("STREAMING", {
+        mode,
+        hop: hopLabel,
+        stabilize_sec: stabilizeSec,
+        stabilize_ticks: requiredStableTicks,
+        activity_idle_timeout_sec: activityIdleTimeoutSec,
+        hard_timeout_sec: hardTimeoutSec,
       });
     }
-  }
 
-  // Attempt 3: Refocus composer + Enter
-  if (!confirmed) {
-    const composerRetry = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
-    if (composerRetry.found) {
-      await page.evaluate(({ composerCandidates }) => {
-        const isVis = (el) => {
-          if (!el) return false;
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        for (const c of composerCandidates || []) {
-          const el = Array.from(document.querySelectorAll(c.css)).find(isVis);
-          if (el) { el.focus(); break; }
-        }
-      }, { composerCandidates: adapter.selectors.composer });
-      await clickResolved(composerRetry, "refocus composer for enter submit");
-      await page.waitForTimeout(150);
+    function computeStreamDelta(prevText, nextText) {
+      const prev = String(prevText || "");
+      const next = String(nextText || "");
+      if (!next || next === prev) return { kind: "none" };
+      if (!prev) return { kind: "delta", delta: next, replaceFrom: 0 };
+      if (next.startsWith(prev)) {
+        return { kind: "delta", delta: next.slice(prev.length), replaceFrom: prev.length };
+      }
+      let lcp = 0;
+      const minLen = Math.min(prev.length, next.length);
+      while (lcp < minLen && prev.charCodeAt(lcp) === next.charCodeAt(lcp)) lcp += 1;
+      if (lcp >= Math.max(0, prev.length - 12) && next.length >= lcp) {
+        return { kind: "delta", delta: next.slice(lcp), replaceFrom: lcp };
+      }
+      return { kind: "snapshot", text: next };
     }
-    await page.keyboard.press("Enter");
-    if (await waitForSubmitConfirmation(2500)) {
-      submitVia = "keyboard_enter";
-      confirmed = true;
-    }
-  }
 
-  // Attempt 4: Refocus composer + Meta+Enter
-  if (!confirmed) {
-    const composerRetry2 = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
-    if (composerRetry2.found) {
-      await clickResolved(composerRetry2, "refocus composer for meta+enter submit");
-      await page.waitForTimeout(150);
-    }
-    await page.keyboard.press("Meta+Enter");
-    if (await waitForSubmitConfirmation(2500)) {
-      submitVia = "keyboard_meta_enter";
-      confirmed = true;
-    }
-  }
+    let stableSince = null;
+    let consecutiveQuietTicks = 0;
+    let lastSample = "";
+    let lastThoughtSample = "";
+    let lastStepText = "";
+    let inStabilizing = false;
+    let completedGate = false;
+    let lastSnap = null;
+    let emittedStreamText = "";
+    let emittedThoughtText = "";
+    let streamSeq = 0;
+    let lastActivityMs = Date.now();
+    let timeoutClockReason = "hard_ceiling";
 
-  if (!confirmed) {
-    const submitFailPng = path.join(debugDir, "submit-failed.png");
-    await page.screenshot({ path: submitFailPng }).catch(() => {});
-    const diagDraft = await readComposerDraft();
-    const diagSend = await resolveElement("sendBtn", adapter.selectors.sendBtn, { requireEnabled: false });
-    appendEvent("SUBMIT_FAILED", {
-      composer: diagDraft,
-      send_btn: diagSend,
-      screenshot: submitFailPng,
-    });
-    throw makeRuntimeError("SUBMIT_FAILED", "Prompt remained unsent after mouse click, DOM click, Enter, and Meta+Enter");
-  }
+    while (Date.now() < hardDeadlineMs) {
+      if (Date.now() - lastActivityMs >= activityIdleTimeoutSec * 1000) {
+        timeoutClockReason = "activity_idle";
+        break;
+      }
 
-  appendEvent("PROMPT_SUBMITTED", {
-    prompt_chars: prompt.length,
-    via: submitVia,
-    confirmed: true,
-    model_active: activeModelLabel,
-    thinking_active: observedThinkingActive,
-    file_count: Array.isArray(files) ? files.length : 0,
-  });
-
-  // --- State Machine with RUN_PROFILES Dual-Clock Timeouts & Approval Parking ---
-  const pollIntervalMs = Number(profile.pollMs) || (mode === "deep_research" ? 1500 : 350);
-  const requiredStableTicks = Number(profile.stabilizeTicks) || (mode === "task" ? 10 : 6);
-  const stabilizeSec =
-    Number(profile.stabilizeSec) ||
-    (mode === "deep_research"
-      ? adapter.timing.stabilizeSecDeepResearch
-      : mode === "task"
-        ? (adapter.timing.stabilizeSecTask || 3.5)
-        : mode === "search"
-          ? adapter.timing.stabilizeSecSearch
-          : adapter.timing.stabilizeSecStandard);
-  const minChars = adapter.timing.minChars || 12;
-
-  if (mode === "deep_research") {
-    updatePhase("awaiting_plan", "awaiting_plan");
-    appendEvent("AWAITING_PLAN", { plan_wait_sec: adapter.timing.planWaitSec });
-    const planDeadline = Math.min(hardDeadlineMs, Date.now() + (adapter.timing.planWaitSec || 90) * 1000);
-    let enteredResearching = false;
-    let clarifyStableSince = null;
-    let clarifyLastSample = "";
-
-    while (Date.now() < planDeadline) {
       const wall = await detectWall(false);
       if (wall.hit) {
         await handleNeedsHuman(wall.reason, wall.detail);
         exitRunner(0);
       }
-      const planBtn = await resolveElement("planConfirmBtn", adapter.selectors.planConfirmBtn, { requireEnabled: true, scrollIntoView: true });
-      if (planBtn.found) {
-        await clickResolved(planBtn, "confirm deep research plan");
-        appendEvent("PLAN_CONFIRMED", { button_id: planBtn.id, text: planBtn.text });
-        enteredResearching = true;
-        await page.waitForTimeout(1500);
-        break;
-      }
+
       const snap = await inspectConversationState(baselineTurns);
-      if (snap.progressVisible && snap.turnCount > baselineTurns) {
-        appendEvent("AUTO_RESEARCH_STARTED", { progress_text: snap.progressText });
-        enteredResearching = true;
-        break;
-      }
-      if (snap.turnCount > baselineTurns && snap.charCount >= 10 && !snap.stopVisible && !snap.progressVisible && snap.actionBarVisible) {
-        if (snap.textSample === clarifyLastSample) {
-          if (clarifyStableSince && Date.now() - clarifyStableSince >= 6000) {
-            await handleNeedsHuman("deep_research_clarification", {
-              preview: snap.textSample.slice(0, 200),
-            });
-            exitRunner(0);
-          }
-        } else {
-          clarifyLastSample = snap.textSample;
-          clarifyStableSince = Date.now();
+      lastSnap = snap;
+
+      // --- WAITING_HUMAN Approval-Card Detection (NEVER auto-click Allow/Approve!) ---
+      if (snap.approvalCardVisible) {
+        const approvalPng = path.join(debugDir, "approval-card.png");
+        await page.screenshot({ path: approvalPng }).catch(() => {});
+        const curUrl = await page.url().catch(() => adapter.url);
+
+        if (onApproval === "abort") {
+          appendEvent("ACTION_REQUIRED", {
+            action: "approval_required",
+            policy: "abort",
+            card_text: snap.approvalCardText,
+            url: curUrl,
+            screenshot: approvalPng,
+          });
+          throw makePreconditionError(
+            "ABORTED_APPROVAL_TIMEOUT",
+            "Approval card appeared while --on-approval=abort is configured: " + (snap.approvalCardText || "approval required"),
+            { card_text: snap.approvalCardText, screenshot: approvalPng }
+          );
         }
-      } else {
-        clarifyStableSince = null;
-      }
-      await page.waitForTimeout(1500);
-    }
 
-    if (!enteredResearching) {
-      appendEvent("PLAN_WAIT_ELAPSED_CONTINUING", { reason: "proceeding_to_researching_monitor" });
-    }
-
-    updatePhase("researching", "researching");
-    appendEvent("RESEARCHING", { stabilize_sec: stabilizeSec });
-  } else {
-    updatePhase("streaming", "streaming");
-    appendEvent("STREAMING", {
-      mode,
-      stabilize_sec: stabilizeSec,
-      stabilize_ticks: requiredStableTicks,
-      activity_idle_timeout_sec: activityIdleTimeoutSec,
-      hard_timeout_sec: hardTimeoutSec,
-    });
-  }
-
-  function computeStreamDelta(prevText, nextText) {
-    const prev = String(prevText || "");
-    const next = String(nextText || "");
-    if (!next || next === prev) return { kind: "none" };
-    if (!prev) return { kind: "delta", delta: next, replaceFrom: 0 };
-    if (next.startsWith(prev)) {
-      return { kind: "delta", delta: next.slice(prev.length), replaceFrom: prev.length };
-    }
-    let lcp = 0;
-    const minLen = Math.min(prev.length, next.length);
-    while (lcp < minLen && prev.charCodeAt(lcp) === next.charCodeAt(lcp)) lcp += 1;
-    if (lcp >= Math.max(0, prev.length - 12) && next.length >= lcp) {
-      return { kind: "delta", delta: next.slice(lcp), replaceFrom: lcp };
-    }
-    return { kind: "snapshot", text: next };
-  }
-
-  let stableSince = null;
-  let consecutiveQuietTicks = 0;
-  let lastSample = "";
-  let lastThoughtSample = "";
-  let lastStepText = "";
-  let inStabilizing = false;
-  let completedGate = false;
-  let lastSnap = null;
-  let emittedStreamText = "";
-  let emittedThoughtText = "";
-  let streamSeq = 0;
-  let lastActivityMs = Date.now();
-  let timeoutClockReason = "hard_ceiling";
-
-  while (Date.now() < hardDeadlineMs) {
-    if (Date.now() - lastActivityMs >= activityIdleTimeoutSec * 1000) {
-      timeoutClockReason = "activity_idle";
-      break;
-    }
-
-    const wall = await detectWall(false);
-    if (wall.hit) {
-      await handleNeedsHuman(wall.reason, wall.detail);
-      exitRunner(0);
-    }
-
-    const snap = await inspectConversationState(baselineTurns);
-    lastSnap = snap;
-
-    // --- WAITING_HUMAN Approval-Card Detection (NEVER auto-click Allow/Approve!) ---
-    if (snap.approvalCardVisible) {
-      const approvalPng = path.join(debugDir, "approval-card.png");
-      await page.screenshot({ path: approvalPng }).catch(() => {});
-      const curUrl = await page.url().catch(() => adapter.url);
-
-      if (onApproval === "abort") {
+        // onApproval === "park": set waiting_human, pause activityIdleTimeout, keep heartbeat, alert ONCE, auto-resume on dismiss
+        const parkStartMs = Date.now();
+        const parkDeadlineMs = Math.min(hardDeadlineMs, parkStartMs + approvalTimeoutSec * 1000);
+        updatePhase("waiting_human", "waiting_human", {
+          needs_human_reason: "approval_required",
+          space_id: task ? task.spaceId : null,
+          url: curUrl,
+        });
         appendEvent("ACTION_REQUIRED", {
           action: "approval_required",
-          policy: "abort",
+          policy: "park",
           card_text: snap.approvalCardText,
+          space_id: task ? task.spaceId : null,
+          space_name: task ? task.name : null,
           url: curUrl,
+          approval_timeout_sec: approvalTimeoutSec,
           screenshot: approvalPng,
         });
-        throw makePreconditionError(
-          "ABORTED_APPROVAL_TIMEOUT",
-          "Approval card appeared while --on-approval=abort is configured: " + (snap.approvalCardText || "approval required"),
-          { card_text: snap.approvalCardText, screenshot: approvalPng }
+        triggerLocalHandoffAlert(
+          adapter.displayName + " 任务等待审批",
+          "任务 " + jobId + " 出现审批卡片（「" + (snap.approvalCardText || "允许/批准") + "」），请前往 Ego Lite Space「" + (task ? task.name : "web-ai-research-" + jobId) + "」手动确认。"
         );
-      }
 
-      // onApproval === "park": set waiting_human, pause activityIdleTimeout, keep heartbeat, alert ONCE, auto-resume on dismiss
-      const parkStartMs = Date.now();
-      const parkDeadlineMs = Math.min(hardDeadlineMs, parkStartMs + approvalTimeoutSec * 1000);
-      updatePhase("waiting_human", "waiting_human", {
-        needs_human_reason: "approval_required",
-        space_id: task ? task.spaceId : null,
-        url: curUrl,
-      });
-      appendEvent("ACTION_REQUIRED", {
-        action: "approval_required",
-        policy: "park",
-        card_text: snap.approvalCardText,
-        space_id: task ? task.spaceId : null,
-        space_name: task ? task.name : null,
-        url: curUrl,
-        approval_timeout_sec: approvalTimeoutSec,
-        screenshot: approvalPng,
-      });
-      triggerLocalHandoffAlert(
-        adapter.displayName + " 任务等待审批",
-        "任务 " + jobId + " 出现审批卡片（「" + (snap.approvalCardText || "允许/批准") + "」），请前往 Ego Lite Space「" + (task ? task.name : "web-ai-research-" + jobId) + "」手动确认。"
-      );
-
-      let resolved = false;
-      while (Date.now() < parkDeadlineMs) {
-        updatePhase("waiting_human", "waiting_human");
-        await page.waitForTimeout(500);
-        const waitSnap = await inspectConversationState(baselineTurns);
-        if (!waitSnap.approvalCardVisible) {
-          resolved = true;
-          break;
+        let resolved = false;
+        while (Date.now() < parkDeadlineMs) {
+          updatePhase("waiting_human", "waiting_human");
+          await page.waitForTimeout(500);
+          const waitSnap = await inspectConversationState(baselineTurns);
+          if (!waitSnap.approvalCardVisible) {
+            resolved = true;
+            break;
+          }
         }
-      }
 
-      if (!resolved) {
-        throw makePreconditionError(
-          "ABORTED_APPROVAL_TIMEOUT",
-          "Timed out after " + approvalTimeoutSec + "s waiting for human approval on card: " + (snap.approvalCardText || "approval required"),
-          { card_text: snap.approvalCardText, screenshot: approvalPng }
-        );
-      }
-
-      const waitedSec = Math.round((Date.now() - parkStartMs) / 100) / 10;
-      appendEvent("APPROVAL_RESOLVED", { waited_sec: waitedSec });
-      // Activity idle clock was paused while parked — refresh it on resume!
-      lastActivityMs = Date.now();
-      consecutiveQuietTicks = 0;
-      stableSince = null;
-      inStabilizing = false;
-      updatePhase(mode === "deep_research" ? "researching" : "streaming", "resumed_after_approval", {
-        needs_human_reason: null,
-      });
-      continue;
-    }
-
-    // Track task step updates and refresh activity idle clock
-    if (snap.taskStepLoading) {
-      const stepSig = snap.taskStepText || snap.taskStepId || "step_loading";
-      if (stepSig !== lastStepText) {
-        lastStepText = stepSig;
-        streamSeq += 1;
-        appendEvent("STEP_UPDATE", {
-          seq: streamSeq,
-          step_text: snap.taskStepText || "",
-          step_id: snap.taskStepId || null,
-        });
-        lastActivityMs = Date.now();
-      }
-    }
-
-    const hasNewTurn = snap.turnCount > baselineTurns || snap.hasReportPanel;
-    let textChangedThisTick = false;
-    let thinkingChangedThisTick = false;
-
-    if (hasNewTurn) {
-      const thoughtDelta = computeStreamDelta(emittedThoughtText, snap.thoughtText || "");
-      if (thoughtDelta.kind === "delta" && thoughtDelta.delta.length > 0) {
-        streamSeq += 1;
-        appendEvent("THINKING_DELTA", {
-          seq: streamSeq,
-          delta: thoughtDelta.delta,
-          char_count: (snap.thoughtText || "").length,
-        });
-        emittedThoughtText = snap.thoughtText || "";
-        thinkingChangedThisTick = true;
-        lastActivityMs = Date.now();
-      }
-
-      const textDelta = computeStreamDelta(emittedStreamText, snap.streamText || "");
-      if (textDelta.kind === "delta" && textDelta.delta.length > 0) {
-        streamSeq += 1;
-        appendEvent("TEXT_DELTA", {
-          seq: streamSeq,
-          delta: textDelta.delta,
-          replace_from: textDelta.replaceFrom,
-          char_count: (snap.streamText || "").length,
-        });
-        emittedStreamText = snap.streamText || "";
-        textChangedThisTick = true;
-        lastActivityMs = Date.now();
-      } else if (textDelta.kind === "snapshot") {
-        streamSeq += 1;
-        appendEvent("TEXT_SNAPSHOT", {
-          seq: streamSeq,
-          text: textDelta.text,
-          char_count: (snap.streamText || "").length,
-        });
-        emittedStreamText = snap.streamText || "";
-        textChangedThisTick = true;
-        lastActivityMs = Date.now();
-      }
-    }
-
-    const textSilent = !textChangedThisTick && snap.textSample === lastSample;
-    const thinkingSilent = !thinkingChangedThisTick && snap.thoughtSample === lastThoughtSample;
-    const effectiveMinChars = (snap.actionBarVisible || snap.sendReady) && !snap.stopVisible && !snap.progressVisible && !snap.taskStepLoading ? 2 : minChars;
-
-    // Multi-dimensional Turbo stability gate:
-    // Allow 0.8s fast window ONLY when DOM definitively confirms !generating && actionBarVisible && copyBtnReady;
-    // otherwise fall back to >= 2.0s conservative window.
-    const turboDefinitiveDone =
-      safetyMode === "turbo" &&
-      mode !== "deep_research" &&
-      !snap.stopVisible &&
-      !snap.progressVisible &&
-      !snap.taskStepLoading &&
-      !snap.approvalCardVisible &&
-      snap.actionBarVisible &&
-      snap.copyBtnReady;
-    const turboFastSec = Number(safetyPolicy?.turboFastStabilitySec) || 0.8;
-    const turboFallbackSec = Math.max(2.0, Number(safetyPolicy?.minStabilityWindowSec) || 2.0);
-    const effectiveStabilizeSec =
-      safetyMode === "turbo" && mode !== "deep_research"
-        ? (turboDefinitiveDone ? turboFastSec : Math.max(turboFallbackSec, stabilizeSec))
-        : stabilizeSec;
-    const effectiveRequiredTicks =
-      safetyMode === "turbo" && mode === "task"
-        ? (turboDefinitiveDone
-            ? Math.max(3, Math.ceil(turboFastSec / (pollIntervalMs / 1000)))
-            : Math.max(requiredStableTicks, Math.ceil(turboFallbackSec / (pollIntervalMs / 1000))))
-        : requiredStableTicks;
-
-    if (mode === "task") {
-      // Task mode conjunctive completion across consecutive quiet ticks:
-      // !stopVisible && !taskStepLoading && !approvalCardVisible && textSilent && thinkingSilent && (actionBarVisible || sendReady)
-      const taskQuietTick =
-        hasNewTurn &&
-        snap.charCount >= effectiveMinChars &&
-        !snap.stopVisible &&
-        !snap.taskStepLoading &&
-        !snap.progressVisible &&
-        !snap.approvalCardVisible &&
-        textSilent &&
-        thinkingSilent &&
-        (snap.actionBarVisible || snap.sendReady);
-
-      if (taskQuietTick) {
-        consecutiveQuietTicks += 1;
-        if (!inStabilizing) {
-          inStabilizing = true;
-          updatePhase("stabilizing", "stabilizing", { char_count: snap.charCount });
-          appendEvent("STABILIZING", {
-            char_count: snap.charCount,
-            required_ticks: effectiveRequiredTicks,
-            required_sec: effectiveStabilizeSec,
-            safety_mode: safetyMode,
-            turbo_fast_gate: turboDefinitiveDone,
-          });
+        if (!resolved) {
+          throw makePreconditionError(
+            "ABORTED_APPROVAL_TIMEOUT",
+            "Timed out after " + approvalTimeoutSec + "s waiting for human approval on card: " + (snap.approvalCardText || "approval required"),
+            { card_text: snap.approvalCardText, screenshot: approvalPng }
+          );
         }
-        if (consecutiveQuietTicks >= effectiveRequiredTicks) {
-          completedGate = true;
-          appendEvent("STABILITY_GATE_PASSED", {
-            mode: "task",
-            char_count: snap.charCount,
-            turn_count: snap.turnCount,
-            baseline_turns: baselineTurns,
-            consecutive_ticks: consecutiveQuietTicks,
-            stable_sec: effectiveStabilizeSec,
-            safety_mode: safetyMode,
-            turbo_fast_gate: turboDefinitiveDone,
-          });
-          break;
-        }
-      } else {
-        lastSample = snap.textSample;
-        lastThoughtSample = snap.thoughtSample;
+
+        const waitedSec = Math.round((Date.now() - parkStartMs) / 100) / 10;
+        appendEvent("APPROVAL_RESOLVED", { waited_sec: waitedSec });
+        lastActivityMs = Date.now();
         consecutiveQuietTicks = 0;
-        if (inStabilizing) {
-          inStabilizing = false;
-          updatePhase("streaming", "content_resumed");
-        } else {
-          updatePhase("streaming", snap.taskStepLoading ? "task_step_running" : "streaming", {
-            char_count: snap.charCount,
+        stableSince = null;
+        inStabilizing = false;
+        updatePhase(mode === "deep_research" ? "researching" : "streaming", "resumed_after_approval", {
+          needs_human_reason: null,
+        });
+        continue;
+      }
+
+      // Track task step updates and refresh activity idle clock
+      if (snap.taskStepLoading) {
+        const stepSig = snap.taskStepText || snap.taskStepId || "step_loading";
+        if (stepSig !== lastStepText) {
+          lastStepText = stepSig;
+          streamSeq += 1;
+          appendEvent("STEP_UPDATE", {
+            seq: streamSeq,
+            step_text: snap.taskStepText || "",
+            step_id: snap.taskStepId || null,
           });
+          lastActivityMs = Date.now();
         }
       }
-    } else {
-      // Standard / Search / Deep Research 4-conjunct gate
-      const conjunct123 =
-        hasNewTurn &&
-        snap.charCount >= effectiveMinChars &&
+
+      // Strict DOM stale-turn barrier (prevAssistantTurnCount, prevLastTurnDigest) on follow-up hops
+      let hasNewTurn = snap.turnCount > baselineTurns || snap.hasReportPanel;
+      if (hasNewTurn && isFollowUpHop && prevLastTurnDigest && !snap.hasReportPanel) {
+        const curDigest = computeLocalTurnDigest(snap.streamText || snap.textSample || "");
+        if (curDigest && curDigest === prevLastTurnDigest && !snap.stopVisible) {
+          hasNewTurn = false;
+        }
+      }
+
+      let textChangedThisTick = false;
+      let thinkingChangedThisTick = false;
+
+      if (hasNewTurn) {
+        const thoughtDelta = computeStreamDelta(emittedThoughtText, snap.thoughtText || "");
+        if (thoughtDelta.kind === "delta" && thoughtDelta.delta.length > 0) {
+          streamSeq += 1;
+          appendEvent("THINKING_DELTA", {
+            seq: streamSeq,
+            delta: thoughtDelta.delta,
+            char_count: (snap.thoughtText || "").length,
+          });
+          emittedThoughtText = snap.thoughtText || "";
+          thinkingChangedThisTick = true;
+          lastActivityMs = Date.now();
+        }
+
+        const textDelta = computeStreamDelta(emittedStreamText, snap.streamText || "");
+        if (textDelta.kind === "delta" && textDelta.delta.length > 0) {
+          streamSeq += 1;
+          appendEvent("TEXT_DELTA", {
+            seq: streamSeq,
+            delta: textDelta.delta,
+            replace_from: textDelta.replaceFrom,
+            char_count: (snap.streamText || "").length,
+          });
+          emittedStreamText = snap.streamText || "";
+          textChangedThisTick = true;
+          lastActivityMs = Date.now();
+        } else if (textDelta.kind === "snapshot") {
+          streamSeq += 1;
+          appendEvent("TEXT_SNAPSHOT", {
+            seq: streamSeq,
+            text: textDelta.text,
+            char_count: (snap.streamText || "").length,
+          });
+          emittedStreamText = snap.streamText || "";
+          textChangedThisTick = true;
+          lastActivityMs = Date.now();
+        }
+      }
+
+      const textSilent = !textChangedThisTick && snap.textSample === lastSample;
+      const thinkingSilent = !thinkingChangedThisTick && snap.thoughtSample === lastThoughtSample;
+      const effectiveMinChars = (snap.actionBarVisible || snap.sendReady) && !snap.stopVisible && !snap.progressVisible && !snap.taskStepLoading ? 2 : minChars;
+
+      const turboDefinitiveDone =
+        safetyMode === "turbo" &&
+        mode !== "deep_research" &&
         !snap.stopVisible &&
         !snap.progressVisible &&
+        !snap.taskStepLoading &&
         !snap.approvalCardVisible &&
-        (snap.actionBarVisible || snap.hasReportPanel);
+        snap.actionBarVisible &&
+        snap.copyBtnReady;
+      const turboFastSec = Number(safetyPolicy?.turboFastStabilitySec) || 0.8;
+      const turboFallbackSec = Math.max(2.0, Number(safetyPolicy?.minStabilityWindowSec) || 2.0);
+      const effectiveStabilizeSec =
+        safetyMode === "turbo" && mode !== "deep_research"
+          ? (turboDefinitiveDone ? turboFastSec : Math.max(turboFallbackSec, stabilizeSec))
+          : stabilizeSec;
+      const effectiveRequiredTicks =
+        safetyMode === "turbo" && mode === "task"
+          ? (turboDefinitiveDone
+              ? Math.max(3, Math.ceil(turboFastSec / (pollIntervalMs / 1000)))
+              : Math.max(requiredStableTicks, Math.ceil(turboFallbackSec / (pollIntervalMs / 1000))))
+          : requiredStableTicks;
 
-      if (conjunct123) {
-        if (snap.textSample === lastSample && snap.thoughtSample === lastThoughtSample) {
-          if (!stableSince) stableSince = Date.now();
+      if (mode === "task") {
+        const taskQuietTick =
+          hasNewTurn &&
+          snap.charCount >= effectiveMinChars &&
+          !snap.stopVisible &&
+          !snap.taskStepLoading &&
+          !snap.progressVisible &&
+          !snap.approvalCardVisible &&
+          textSilent &&
+          thinkingSilent &&
+          (snap.actionBarVisible || snap.sendReady);
+
+        if (taskQuietTick) {
+          consecutiveQuietTicks += 1;
           if (!inStabilizing) {
             inStabilizing = true;
             updatePhase("stabilizing", "stabilizing", { char_count: snap.charCount });
             appendEvent("STABILIZING", {
               char_count: snap.charCount,
+              required_ticks: effectiveRequiredTicks,
               required_sec: effectiveStabilizeSec,
               safety_mode: safetyMode,
               turbo_fast_gate: turboDefinitiveDone,
             });
           }
-          if (Date.now() - stableSince >= effectiveStabilizeSec * 1000) {
+          if (consecutiveQuietTicks >= effectiveRequiredTicks) {
             completedGate = true;
             appendEvent("STABILITY_GATE_PASSED", {
-              mode,
+              mode: "task",
               char_count: snap.charCount,
               turn_count: snap.turnCount,
               baseline_turns: baselineTurns,
+              consecutive_ticks: consecutiveQuietTicks,
               stable_sec: effectiveStabilizeSec,
               safety_mode: safetyMode,
               turbo_fast_gate: turboDefinitiveDone,
@@ -3726,46 +3753,346 @@ try {
         } else {
           lastSample = snap.textSample;
           lastThoughtSample = snap.thoughtSample;
-          stableSince = Date.now();
+          consecutiveQuietTicks = 0;
+          if (inStabilizing) {
+            inStabilizing = false;
+            updatePhase("streaming", "content_resumed");
+          } else {
+            updatePhase("streaming", snap.taskStepLoading ? "task_step_running" : "streaming", {
+              char_count: snap.charCount,
+            });
+          }
         }
       } else {
-        lastSample = snap.textSample;
-        lastThoughtSample = snap.thoughtSample;
-        stableSince = null;
-        if (inStabilizing) {
-          inStabilizing = false;
-          updatePhase(mode === "deep_research" ? "researching" : "streaming", "content_resumed");
+        const conjunct123 =
+          hasNewTurn &&
+          snap.charCount >= effectiveMinChars &&
+          !snap.stopVisible &&
+          !snap.progressVisible &&
+          !snap.approvalCardVisible &&
+          (snap.actionBarVisible || snap.hasReportPanel);
+
+        if (conjunct123) {
+          if (snap.textSample === lastSample && snap.thoughtSample === lastThoughtSample) {
+            if (!stableSince) stableSince = Date.now();
+            if (!inStabilizing) {
+              inStabilizing = true;
+              updatePhase("stabilizing", "stabilizing", { char_count: snap.charCount });
+              appendEvent("STABILIZING", {
+                char_count: snap.charCount,
+                required_sec: effectiveStabilizeSec,
+                safety_mode: safetyMode,
+                turbo_fast_gate: turboDefinitiveDone,
+              });
+            }
+            if (Date.now() - stableSince >= effectiveStabilizeSec * 1000) {
+              completedGate = true;
+              appendEvent("STABILITY_GATE_PASSED", {
+                mode,
+                char_count: snap.charCount,
+                turn_count: snap.turnCount,
+                baseline_turns: baselineTurns,
+                stable_sec: effectiveStabilizeSec,
+                safety_mode: safetyMode,
+                turbo_fast_gate: turboDefinitiveDone,
+              });
+              break;
+            }
+          } else {
+            lastSample = snap.textSample;
+            lastThoughtSample = snap.thoughtSample;
+            stableSince = Date.now();
+          }
         } else {
-          updatePhase(mode === "deep_research" ? "researching" : "streaming", snap.progressVisible ? "searching_or_researching" : "streaming", {
-            char_count: snap.charCount,
-          });
+          lastSample = snap.textSample;
+          lastThoughtSample = snap.thoughtSample;
+          stableSince = null;
+          if (inStabilizing) {
+            inStabilizing = false;
+            updatePhase(mode === "deep_research" ? "researching" : "streaming", "content_resumed");
+          } else {
+            updatePhase(mode === "deep_research" ? "researching" : "streaming", snap.progressVisible ? "searching_or_researching" : "streaming", {
+              char_count: snap.charCount,
+            });
+          }
         }
       }
+
+      await page.waitForTimeout(pollIntervalMs);
     }
 
-    await page.waitForTimeout(pollIntervalMs);
+    if (!completedGate) {
+      const timeoutPng = path.join(debugDir, "timeout.png");
+      await page.screenshot({ path: timeoutPng }).catch(() => {});
+      appendEvent("TIMEOUT_DIAGNOSTIC", {
+        clock: timeoutClockReason,
+        activity_idle_timeout_sec: activityIdleTimeoutSec,
+        hard_timeout_sec: hardTimeoutSec,
+        last_snap: lastSnap,
+        screenshot: timeoutPng,
+      });
+      const timeoutMsg =
+        timeoutClockReason === "activity_idle"
+          ? "Exceeded activity idle timeout (" + activityIdleTimeoutSec + "s without TEXT_DELTA/THINKING_DELTA/STEP_UPDATE)"
+          : "Exceeded hard timeout (" + hardTimeoutSec + "s) without passing completion gate";
+      throw makeRuntimeError("TIMEOUT", "TIMEOUT_WAITING_FOR_COMPLETION: " + timeoutMsg);
+    }
+
+    // Extract via page-scoped memory clipboard hook + DOM fallback
+    updatePhase("extracting", "extracting");
+    const extracted = await extractTargetTurn(baselineTurns);
+    const turnMarkdown = pickTurnMarkdown(extracted);
+
+    return {
+      baselineTurns,
+      extracted,
+      lastSnap,
+      emittedThoughtText,
+      turnMarkdown,
+    };
   }
 
-  if (!completedGate) {
-    const timeoutPng = path.join(debugDir, "timeout.png");
-    await page.screenshot({ path: timeoutPng }).catch(() => {});
-    appendEvent("TIMEOUT_DIAGNOSTIC", {
-      clock: timeoutClockReason,
-      activity_idle_timeout_sec: activityIdleTimeoutSec,
-      hard_timeout_sec: hardTimeoutSec,
-      last_snap: lastSnap,
-      screenshot: timeoutPng,
+  let baselineTurns = 0;
+  let extracted = null;
+  let lastSnap = null;
+  let emittedThoughtText = "";
+  let toolLoopSummary = null;
+
+  if (!toolLoop || !toolLoop.enabled) {
+    // Unchanged v2.2.0 single-turn fast path (--tools none)
+    const single = await submitAndWaitForTurn(prompt, { isFollowUpHop: false, hopIndex: 0 });
+    baselineTurns = single.baselineTurns;
+    extracted = single.extracted;
+    lastSnap = single.lastSnap;
+    emittedThoughtText = single.emittedThoughtText;
+  } else {
+    // v2.3.0 Warm-Tab Multi-Hop Tool-Call Loop (reuses single live tab across risk === "read" hops)
+    const loopMod = await import(urlMod.pathToFileURL(toolLoop.loopModulePath).href);
+    const toolRegistry = loopMod.createToolRegistry({
+      toolsMode: toolLoop.toolsMode,
+      workspace: toolLoop.workspace,
+      skillDirs: toolLoop.skillDirs || [],
+      allowSkills: toolLoop.allowSkills || [],
+      toolConfigPath: toolLoop.toolConfigPath || null,
     });
-    const timeoutMsg =
-      timeoutClockReason === "activity_idle"
-        ? "Exceeded activity idle timeout (" + activityIdleTimeoutSec + "s without TEXT_DELTA/THINKING_DELTA/STEP_UPDATE)"
-        : "Exceeded hard timeout (" + hardTimeoutSec + "s) without passing completion gate";
-    throw makeRuntimeError("TIMEOUT", "TIMEOUT_WAITING_FOR_COMPLETION: " + timeoutMsg);
-  }
+    const loopState = loopMod.createToolLoopState({
+      maxToolHops: toolLoop.maxToolHops,
+      initialNonce: toolLoop.loopState?.active_nonce || null,
+      hopCount: toolLoop.hopCount || 0,
+      finalHopOnly: Boolean(toolLoop.loopState?.final_hop_only),
+      protocolErrorStreak: toolLoop.loopState?.protocol_error_streak || 0,
+      seenCallIds: toolLoop.loopState?.seen_call_ids || [],
+      seenArgHashes: toolLoop.loopState?.seen_arg_hashes || {},
+      toolHops: toolLoop.toolHops || [],
+      redactionsCount: toolLoop.redactionsCount || 0,
+    });
 
-  // Extract via page-scoped memory clipboard hook + DOM fallback
-  updatePhase("extracting", "extracting");
-  const extracted = await extractTargetTurn(baselineTurns);
+    let currentTurnPrompt = prompt;
+    let turnIndex = 0;
+    let lastSendMs = 0;
+    let prevLastTurnDigest = "";
+    let lastKnownConversationUrl = await page.url().catch(() => targetUrl || adapter.url);
+    let warmTabCrashFallbacks = 0;
+
+    const reopenWarmTabForResume = async (resumeUrl) => {
+      try {
+        if (task) await task.finish({ keep: [] });
+      } catch {}
+      task = await taskSpace("web-ai-research-" + jobId + "-resume-" + warmTabCrashFallbacks);
+      page = task.page("p1");
+      try {
+        await page.cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
+        await page.cdp("Page.setWebLifecycleState", { state: "active" });
+        await page.cdp("Page.addScriptToEvaluateOnNewDocument", { source: clipboardHookSource });
+      } catch {}
+      await page.goto(resumeUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      const waitUntil = Math.min(hardDeadlineMs, Date.now() + 25_000);
+      while (Date.now() < waitUntil) {
+        const comp = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+        if (comp.found) {
+          composer = comp;
+          break;
+        }
+        await page.waitForTimeout(500);
+      }
+      await page.evaluate((src) => {
+        if (!window.__WEB_AI_RESEARCH_CLIP_INSTALLED__) {
+          (0, eval)(src);
+        }
+      }, clipboardHookSource).catch(() => {});
+      await page.waitForTimeout(1200);
+    };
+
+    while (true) {
+      let intraHopSlot = null;
+      if (turnIndex > 0) {
+        const elapsedSinceLastSendMs = lastSendMs > 0 ? Math.max(0, Date.now() - lastSendMs) : 0;
+        const waitMs = loopMod.computeIntraHopDelayMs({
+          safetyMode,
+          elapsedSinceLastSendMs,
+        });
+        appendEvent("STEP_UPDATE", {
+          step_id: "tool_hop_pacing",
+          step_text: "Intra-hop pacing (" + Math.round(waitMs / 1000) + "s, " + safetyMode + " mode)",
+          delay_ms: waitMs,
+          hop: turnIndex,
+        });
+        const boundedWait = Math.min(waitMs, Math.max(0, hardDeadlineMs - Date.now() - 5000));
+        if (boundedWait > 0) {
+          await page.waitForTimeout(boundedWait);
+        }
+        intraHopSlot = loopMod.reserveIntraHopSlot(toolLoop.stateDir, provider, {
+          safetyMode,
+          jobId,
+        });
+      }
+
+      let turnRes = null;
+      try {
+        turnRes = await submitAndWaitForTurn(currentTurnPrompt, {
+          isFollowUpHop: turnIndex > 0,
+          hopIndex: turnIndex,
+          prevLastTurnDigest,
+          onSubmitted: () => {
+            lastSendMs = Date.now();
+            if (intraHopSlot) {
+              intraHopSlot.commit();
+              intraHopSlot = null;
+            }
+          },
+        });
+      } catch (turnErr) {
+        if (intraHopSlot) {
+          try { intraHopSlot.rollback(); } catch {}
+          intraHopSlot = null;
+        }
+        if (
+          turnIndex > 0 &&
+          warmTabCrashFallbacks < 1 &&
+          lastKnownConversationUrl &&
+          loopMod.isTabDetachOrCrashError(turnErr)
+        ) {
+          warmTabCrashFallbacks += 1;
+          appendEvent("STATUS_WARNING", {
+            code: "WARM_TAB_CRASH_FALLBACK_RESUME",
+            hop: turnIndex,
+            conversation_url: lastKnownConversationUrl,
+            message: "Warm tab crashed or detached; attempting 1x automatic fallback to Conversation Resume.",
+            error: String(turnErr?.message || turnErr),
+          });
+          await reopenWarmTabForResume(lastKnownConversationUrl);
+          // Retry this hop once via Conversation Resume
+          intraHopSlot = loopMod.reserveIntraHopSlot(toolLoop.stateDir, provider, {
+            safetyMode,
+            jobId,
+          });
+          try {
+            turnRes = await submitAndWaitForTurn(currentTurnPrompt, {
+              isFollowUpHop: true,
+              hopIndex: turnIndex,
+              prevLastTurnDigest,
+              onSubmitted: () => {
+                lastSendMs = Date.now();
+                if (intraHopSlot) {
+                  intraHopSlot.commit();
+                  intraHopSlot = null;
+                }
+              },
+            });
+          } catch (retryErr) {
+            if (intraHopSlot) {
+              try { intraHopSlot.rollback(); } catch {}
+              intraHopSlot = null;
+            }
+            throw retryErr;
+          }
+        } else {
+          throw turnErr;
+        }
+      }
+
+      baselineTurns = turnRes.baselineTurns;
+      extracted = turnRes.extracted;
+      lastSnap = turnRes.lastSnap;
+      emittedThoughtText = turnRes.emittedThoughtText;
+      lastKnownConversationUrl = await page.url().catch(() => lastKnownConversationUrl);
+      prevLastTurnDigest = loopMod.computeTurnDigest(turnRes.turnMarkdown || turnRes.extracted?.turnInnerText || "");
+
+      const evalRes = await loopMod.evaluateHopOutput({
+        markdown: turnRes.turnMarkdown,
+        loopState,
+        registry: toolRegistry,
+        stateDir: toolLoop.stateDir,
+        provider,
+        safetyMode,
+        wsRoot: toolLoop.workspace,
+        onEvent: (type, payload) => appendEvent(type, payload),
+      });
+
+      if (evalRes.action === "final") {
+        toolLoopSummary = {
+          schemaVersion: loopMod.JOB_STATE_SCHEMA_VERSION,
+          hopCount: loopState.hopCount,
+          toolHops: loopState.toolHops,
+          redactionsCount: loopState.redactionsCount,
+          warmTabCrashFallbacks,
+        };
+        appendEvent("TOOL_LOOP_COMPLETED", {
+          hop_count: loopState.hopCount,
+          redactions_count: loopState.redactionsCount,
+          warm_tab_fallbacks: warmTabCrashFallbacks,
+        });
+        break;
+      }
+
+      if (evalRes.action === "require_approval") {
+        // Immediate-release WAITING_HUMAN: persist schemaVersion: 2 state & close browser tab immediately (0s hold!)
+        keepOpenForHuman = false;
+        writeJsonAtomic(outcomePath, {
+          ok: true,
+          outcome: "waiting_human",
+          schemaVersion: loopMod.JOB_STATE_SCHEMA_VERSION,
+          pendingApproval: evalRes.pendingApproval,
+          conversationUrl: lastKnownConversationUrl,
+          hopCount: loopState.hopCount,
+          toolHops: loopState.toolHops,
+          redactionsCount: loopState.redactionsCount,
+          toolLoopState: loopMod.serializeToolLoopState(loopState),
+          modelActive: activeModelLabel,
+          thinkingActive: observedThinkingActive,
+          url: lastKnownConversationUrl,
+        });
+        exitRunner(0);
+      }
+
+      if (evalRes.action === "continue_hop" || evalRes.action === "repair_hop") {
+        currentTurnPrompt = evalRes.prompt;
+        turnIndex += 1;
+        updatePhase("running", "tool_hop_" + turnIndex, {
+          hop_count: loopState.hopCount,
+          redactions_count: loopState.redactionsCount,
+        });
+        continue;
+      }
+
+      if (evalRes.action === "loop_detected") {
+        throw makePreconditionError("ERR_TOOL_LOOP_DETECTED", evalRes.message, {
+          hop_count: loopState.hopCount,
+        });
+      }
+
+      if (evalRes.action === "quota_exhausted") {
+        throw makePreconditionError("QUOTA_EXCEEDED", evalRes.message, {
+          hop_count: loopState.hopCount,
+        });
+      }
+
+      // abort_protocol_error (2 consecutive protocol violations or violation on final hop)
+      throw makePreconditionError(evalRes.code || "TOOL_PROTOCOL_ERROR", evalRes.message, {
+        hop_count: loopState.hopCount,
+      });
+    }
+  }
 
   // Capture clean visual snapshot(s) of the live rendered response (excluding action-bar icons <= 48px)
   let turnRenderPng = null;
@@ -3948,6 +4275,7 @@ try {
     turnRenderPng,
     turnRenderTiles,
     richVisualProbe,
+    toolLoopSummary,
     url: await page.url().catch(() => adapter.url),
   });
 } catch (err) {
@@ -4038,6 +4366,34 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
   const requestedRoute = state.route || "new";
   const downloadArtifacts =
     state.download_artifacts === false || state.downloadArtifacts === false ? false : true;
+
+  // v2.3.0 opt-in whitelisted local skill & tool-call loop fields
+  const toolsMode = state.tools || "none";
+  const workspace = state.workspace || null;
+  const skillDirs = Array.isArray(state.skill_dirs)
+    ? state.skill_dirs
+    : Array.isArray(state.skillDirs)
+      ? state.skillDirs
+      : [];
+  const allowSkills = Array.isArray(state.allow_skills)
+    ? state.allow_skills
+    : Array.isArray(state.allowSkills)
+      ? state.allowSkills
+      : [];
+  const maxToolHops = Number(state.max_tool_hops ?? state.maxToolHops) || 4;
+  const toolConfig = state.tool_config ?? state.toolConfig ?? null;
+  const resumeToolEnvelope =
+    typeof state.resume_tool_envelope === "string" && state.resume_tool_envelope.trim()
+      ? state.resume_tool_envelope
+      : null;
+  const existingToolLoopState =
+    state.tool_loop_state && typeof state.tool_loop_state === "object"
+      ? state.tool_loop_state
+      : null;
+  const existingHopCount = Number(state.hop_count) || 0;
+  const existingToolHops = Array.isArray(state.tool_hops) ? state.tool_hops : [];
+  const existingRedactionsCount = Number(state.redactions_count) || 0;
+  const parkedConversationUrl = state.conversation_url || state.url || null;
 
   // 1. Pre-lock circuit breaker check
   const cbBefore = getCircuitBreaker(stateDir, provider);
@@ -4313,14 +4669,46 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
     const promptTextForRoute = fs.existsSync(paths.promptPath)
       ? fs.readFileSync(paths.promptPath, "utf8")
       : String(state.prompt || "");
-    const sessionRoute = resolveTargetSession(stateDir, {
-      provider,
-      prompt: promptTextForRoute,
-      session: requestedSession,
-      continueLast,
-      topic: requestedTopic,
-      route: requestedRoute,
+
+    // Prepare v2.3.0 opt-in tool loop session (zero overhead when tools === "none")
+    const toolSession = prepareToolLoopSession({
+      toolsMode,
+      workspace,
+      skillDirs,
+      allowSkills,
+      toolConfigPath: toolConfig,
+      maxToolHops,
+      userPrompt: promptTextForRoute,
+      existingLoopState: existingToolLoopState,
+      resumeEnvelope: resumeToolEnvelope,
+      existingHopCount,
+      existingToolHops,
+      existingRedactionsCount,
     });
+
+    const isApprovalResume = Boolean(resumeToolEnvelope && parkedConversationUrl);
+    const sessionRoute = isApprovalResume
+      ? {
+          action: "resume",
+          reason: "tool_approval_resume",
+          score: 1,
+          session: {
+            session_id: state.session?.session_id || null,
+            conversation_id: state.session?.conversation_id || null,
+            conversation_url: parkedConversationUrl,
+            topic: state.session?.topic || requestedTopic || null,
+            turn_count: state.session?.turn_count || existingHopCount,
+          },
+          pendingTopic: requestedTopic || null,
+        }
+      : resolveTargetSession(stateDir, {
+          provider,
+          prompt: promptTextForRoute,
+          session: requestedSession,
+          continueLast,
+          topic: requestedTopic,
+          route: requestedRoute,
+        });
     appendEvent(paths.jobDir, "SESSION_ROUTED", {
       provider,
       action: sessionRoute.action,
@@ -4347,7 +4735,26 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
     if (downloadArtifacts) {
       fs.mkdirSync(paths.downloadsDir, { recursive: true });
     }
-    const promptText = promptTextForRoute;
+    const promptText = toolSession.enabled ? toolSession.initialPrompt : promptTextForRoute;
+    const loopModulePath = fileURLToPath(new URL("./tools/loop.mjs", import.meta.url));
+    const toolLoopConfig = toolSession.enabled
+      ? {
+          enabled: true,
+          loopModulePath,
+          stateDir,
+          toolsMode,
+          workspace: toolSession.registry.wsRoot || workspace,
+          skillDirs,
+          allowSkills,
+          toolConfigPath: toolConfig,
+          maxToolHops: toolSession.loopState.maxToolHops,
+          loopState: serializeToolLoopState(toolSession.loopState),
+          hopCount: toolSession.loopState.hopCount,
+          toolHops: toolSession.loopState.toolHops,
+          redactionsCount: toolSession.loopState.redactionsCount,
+          isApprovalResume,
+        }
+      : null;
 
     const configPath = path.join(paths.debugDir, "runner-config.json");
     const outcomePath = path.join(paths.debugDir, "outcome.json");
@@ -4381,6 +4788,7 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
       resumedSession: sessionRoute.action === "resume" ? sessionRoute.session : null,
       downloadArtifacts,
       downloadsDir: paths.downloadsDir,
+      toolLoop: toolLoopConfig,
       profile,
       prompt: promptText,
       adapter,
@@ -4497,9 +4905,9 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
     const outcome = readJsonSafe(outcomePath, null);
     const latestState = readJobState(stateDir, jobId) || state;
 
-    // Commit reservation if prompt was actually submitted or job completed; otherwise rollback in finally
+    // Commit reservation if prompt was actually submitted or job completed/parked; otherwise rollback in finally
     if (safetyReservationId && !safetyReservationFinalized) {
-      let submitted = outcome?.outcome === "completed";
+      let submitted = outcome?.outcome === "completed" || outcome?.outcome === "waiting_human";
       if (!submitted && fs.existsSync(paths.eventsPath)) {
         try {
           const evRaw = fs.readFileSync(paths.eventsPath, "utf8");
@@ -4518,6 +4926,30 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
     }
 
     // 7. Interpret outcome
+    if (outcome && outcome.outcome === "waiting_human" && outcome.pendingApproval) {
+      // Immediate-release WAITING_HUMAN (0s browser tab & provider lock hold — released in finally!)
+      const parkedUrl = outcome.conversationUrl || outcome.url || parkedConversationUrl || adapter.url;
+      const parkedState = parkJobForApproval(stateDir, jobId, outcome.pendingApproval, {
+        conversation_url: parkedUrl,
+        url: parkedUrl,
+        hop_count: Number(outcome.hopCount) || 0,
+        tool_hops: Array.isArray(outcome.toolHops) ? outcome.toolHops : [],
+        redactions_count: Number(outcome.redactionsCount) || 0,
+        tool_loop_state: outcome.toolLoopState || null,
+        resume_tool_envelope: null,
+        model_active: outcome.modelActive || latestState.model_active || null,
+        thinking_active: outcome.thinkingActive || latestState.thinking_active || null,
+        driver_kind: resolvedDriverKind,
+        safety_mode: effectiveSafetyMode,
+        artifacts: {
+          ...(latestState.artifacts || {}),
+          events_path: paths.eventsPath,
+          runner_log_path: runnerLogPath,
+        },
+      });
+      return parkedState;
+    }
+
     if (outcome && outcome.outcome === "aborted") {
       const errObj = outcome.error || {
         code: "USER_ABORT",
@@ -4775,8 +5207,18 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         });
       }
 
+      const toolSummary = outcome.toolLoopSummary || (toolSession.enabled
+        ? {
+            schemaVersion: JOB_STATE_SCHEMA_VERSION,
+            hopCount: existingHopCount,
+            toolHops: existingToolHops,
+            redactionsCount: existingRedactionsCount,
+          }
+        : null);
+
       const resultDoc = {
         ok: true,
+        ...(toolSummary ? { schemaVersion: JOB_STATE_SCHEMA_VERSION } : {}),
         job_id: jobId,
         provider,
         mode,
@@ -4797,6 +5239,15 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         safety_mode: effectiveSafetyMode,
         session: sessionMeta,
         downloaded_files: downloadedFiles,
+        ...(toolSummary
+          ? {
+              tools: toolsMode,
+              workspace: toolSession.registry.wsRoot || workspace,
+              hop_count: Number(toolSummary.hopCount) || 0,
+              tool_hops: Array.isArray(toolSummary.toolHops) ? toolSummary.toolHops : [],
+              redactions_count: Number(toolSummary.redactionsCount) || 0,
+            }
+          : {}),
         status: "completed",
         extraction_mode: extractionMode,
         markdown,
@@ -4806,6 +5257,7 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         elapsed_sec: elapsedSec,
         completed_at: completedAt,
         url: finalUrl,
+        conversation_url: finalUrl,
         meta: state.meta || null,
         artifacts: {
           markdown_path: paths.markdownPath,
@@ -4818,12 +5270,23 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
       writeJsonAtomic(paths.resultPath, resultDoc);
 
       const finalState = patchJobState(stateDir, jobId, {
+        ...(toolSummary ? { schemaVersion: JOB_STATE_SCHEMA_VERSION } : {}),
         status: "completed",
         phase: "completed",
         driver_kind: resolvedDriverKind,
         safety_mode: effectiveSafetyMode,
         session: sessionMeta,
         downloaded_files: downloadedFiles,
+        ...(toolSummary
+          ? {
+              hop_count: Number(toolSummary.hopCount) || 0,
+              tool_hops: Array.isArray(toolSummary.toolHops) ? toolSummary.toolHops : [],
+              redactions_count: Number(toolSummary.redactionsCount) || 0,
+              pending_approval: null,
+              resume_tool_envelope: null,
+              tool_loop_state: null,
+            }
+          : {}),
         model_active: modelActive,
         thinking_active: thinkingActive,
         local_bridge_status: bridgeStatus,
@@ -4848,6 +5311,7 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         elapsed_sec: elapsedSec,
         completed_at: completedAt,
         url: finalUrl,
+        conversation_url: finalUrl,
         artifacts: resultDoc.artifacts,
       });
       appendEvent(paths.jobDir, "COMPLETED", {

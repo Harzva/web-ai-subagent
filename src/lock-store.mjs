@@ -771,7 +771,9 @@ export function reapJobIfZombie(stateDir, jobId, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const state = readJobState(stateDir, jobId);
   if (!state) return null;
-  if (TERMINAL_STATUSES.has(state.status)) return state;
+  // Parked WAITING_HUMAN jobs intentionally exit their worker with 0s lock hold
+  // while waiting for human approval via CLI / :3858 / MCP; never reap them as crashed.
+  if (TERMINAL_STATUSES.has(state.status) || state.status === "waiting_human") return state;
 
   let zombieReason = null;
   const createdMs = Date.parse(state.created_at || "");

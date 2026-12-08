@@ -14,7 +14,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-8b5cf6?style=flat-square)](./bin/mcp.mjs)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-f59e0b?style=flat-square)](./SKILL.md)
 
-Zero runtime dependencies · Ego Lite default + Node 22 CDP · Multi-Turn Resume & Auto-Routing · Sandboxed Artifact Downloads · Safe / Turbo Guardrails · DevSpace `$ Saved` Telemetry
+Zero runtime dependencies · Ego Lite default + Node 22 CDP · Bidirectional Local Tool/Skill Bridge · Multi-Turn Resume & Auto-Routing · Sandboxed Artifact Downloads · Safe / Turbo Guardrails · DevSpace `$ Saved` Telemetry
 
 </div>
 
@@ -60,6 +60,7 @@ Zero runtime dependencies · Ego Lite default + Node 22 CDP · Multi-Turn Resume
 | 🖥️ **Local Streaming Workbench** (`:3858`) | ✅ | Linear/Raycast-inspired 3-column local UI: SSE streaming, 3-way compare, session directory, download handoff, Turbo modal | [`src/web-server.mjs`](./src/web-server.mjs) |
 | 🪪 **Embeddable SSE Cards** (`/embed/card`) | ✅ | Scoped-token embeddable live progress & DevSpace telemetry cards for external workbenches | [`src/embed-card.html`](./src/embed-card.html) |
 | 📐 **ChatAgent Adapter Protocol v1** | ✅ | Validated `defineAdapter` contract, starter template, `WEB_AI_ADAPTERS_DIR` loader & CLI validator | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
+| 🔧 **Bidirectional Local Tool & Skill Bridge** | ✅ | Opt-in (`--tools none` default) multi-hop `web-ai-tool-call/v1` loop, 2-stage secret firewall & `WAITING_HUMAN` CAS approval gate | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 
 ---
 
@@ -125,6 +126,37 @@ web-ai-subagent run \
   --file ./diagram.png \
   --stream \
   --prompt "Review both attachments and highlight risks."
+```
+
+---
+
+## 🔧 Bidirectional Whitelisted Local Skill & Tool Bridge (`--tools`)
+
+Opt-in (`--tools none` by default) host-authoritative multi-hop tool calling lets web Gemini, ChatGPT, and DeepSeek safely inspect a bounded `--workspace` directory, read opted-in skills (`--allow-skill`), and invoke probed CLI bridges — while enforcing a **2-stage secret firewall** and an **immediate-release `WAITING_HUMAN` approval gate** for every non-read action:
+
+| Local Tool / Bridge | Risk | Status | Security Guarantee | Docs |
+| :--- | :---: | :---: | :--- | :--- |
+| 📂 **`fs_list` / `fs_read` / `fs_grep`** | `read` | ✅ | `realpathSync` confinement (rejects `/` & `$HOME`), pre-read credential denylist (`.env*`, `.ssh/`, `*.pem`), FIFO/binary guard, post-read secret redaction & `16 KiB` cap | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 🧩 **`skill_list` / `skill_read`** | `read` | ✅ | Zero skills exposed by default; reads only opted-in `--allow-skill` `SKILL.md` & `references/**` through secret redactor | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 📄 **`skill_markitdown` / `skill_aihot`** | `read` | ✅ | Built-in read-only CLI presets advertised only when probed on host; `shell: false`, minimal scrubbed `env`, no URLs | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| ⚙️ **Custom `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | Loaded only from `--tool-config` or `~/.config/web-ai-subagent/tool-bridge.json` (never from `--workspace`); defaults to `risk: "exec"` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 🛑 **`WAITING_HUMAN` Approval Gate** | `write` \| `exec` | ✅ | Never auto-runs even in Turbo; immediately releases tab & lock (`0s` hold); atomic CAS `--yes`/`--no`/`--abort` with TOCTOU hash checks | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+
+```bash
+# Inspect enabled & probed local tools
+web-ai-subagent tools list --tools readonly --workspace ./my-repo --json
+
+# Run a warm-tab multi-hop read-only workspace inspection
+web-ai-subagent run \
+  --provider deepseek \
+  --tools readonly \
+  --workspace ./my-repo \
+  --max-tool-hops 4 \
+  --stream-text \
+  --prompt "Inspect package.json and src/index.mjs and explain the exports."
+
+# Approve, deny, or abort a paused WAITING_HUMAN non-read tool call
+web-ai-subagent approve <jobId> <callId> --yes|--no|--abort
 ```
 
 ---

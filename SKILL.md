@@ -1,9 +1,9 @@
 ---
 name: web-ai-subagent
-description: Zero-dependency local CLI, SSE Web Workbench (:3858), and MCP stdio server turning logged-in Gemini, ChatGPT, and DeepSeek web subscriptions into zero-API-cost local AI subagents (Ego Lite default + Node 22 Chrome/Edge CDP) with multi-turn session resume/auto-routing, sandboxed artifact auto-downloads, Safe/Turbo guardrails, DevSpace telemetry with API USD savings, and ChatAgent Adapter Protocol v1.
+description: Zero-dependency local CLI, SSE Web Workbench (:3858), and MCP stdio server turning logged-in Gemini, ChatGPT, and DeepSeek web subscriptions into zero-API-cost local AI subagents (Ego Lite default + Node 22 Chrome/Edge CDP) with opt-in bidirectional whitelisted local tool/skill calling (secret firewall + WAITING_HUMAN approval gate), multi-turn session resume/auto-routing, sandboxed artifact auto-downloads, Safe/Turbo guardrails, DevSpace telemetry with API USD savings, and ChatAgent Adapter Protocol v1.
 license: MIT
 metadata:
-  version: "2.2.0"
+  version: "2.3.0"
   repository: "https://github.com/Harzva/web-ai-subagent"
   aliases:
     - web-ai-research
@@ -16,6 +16,7 @@ Zero-dependency Node.js 22+ ESM CLI (`web-ai-subagent`, backwards-compatible ali
 ## When to Use
 
 - Running **Gemini** (`standard`, `--search`, `--task`, `--thinking low|medium|high`, `--local-bridge auto|require|off`, `--deep-research`), **ChatGPT** (`standard`, `--search`, `--deep-research`), **DeepSeek** (`standard`, `--search`, `--thinking on|off`), or 2-way / 3-way concurrent **`compare --all`**.
+- Letting a web AI safely inspect a bounded local workspace or opted-in skills in a multi-hop loop (`--tools readonly|all|<csv> --workspace <dir> --allow-skill <csv> --max-tool-hops <1..10>`), or approving/denying/aborting paused `WAITING_HUMAN` tool calls (`approve <jobId> <callId> --yes|--no|--abort`).
 - Resuming multi-turn web AI conversations (`--session <ref>`, `--continue-last`, `--topic <key>`, `--route auto`) or inspecting/deleting local sessions (`sessions list|show|delete`).
 - Automatically downloading generated files & images (`downloaded_files`) to local `<stateDir>/jobs/<jobId>/downloads/` with SHA-256 and exact local paths for immediate agent handoff.
 - Attaching one or more local files silently (`--file <path>` repeatable, zero OS file dialogs) to Gemini, ChatGPT, or DeepSeek.
@@ -25,21 +26,25 @@ Zero-dependency Node.js 22+ ESM CLI (`web-ai-subagent`, backwards-compatible ali
 
 ## Safety & Architecture Guarantees
 
-1. **Pluggable Browser Drivers (`--driver auto|ego|cdp`)**:
+1. **Opt-In Bidirectional Tool & Skill Bridge (`--tools none` default)**:
+   - Disabled by default; requires explicit `--workspace <dir>` (rejects `/` and `$HOME`).
+   - Two-stage firewall: `realpathSync` confinement + pre-read credential denylist (`.env*`, `.ssh/`, `.aws/`, `*.pem`, FIFO/binary protection) + post-read secret redactor (`[REDACTED:<KIND>]`, `16 KiB` cap, nonce/tag defanging).
+   - Non-read tools (`write`/`exec`) **never** auto-execute even in Turbo; immediately release browser tab & provider lock (`0s` hold) in `WAITING_HUMAN` and require explicit atomic CAS approval (`approve <jobId> <callId> --yes|--no|--abort` or `:3858` / MCP) with TOCTOU hash re-checks.
+2. **Pluggable Browser Drivers (`--driver auto|ego|cdp`)**:
    - `auto` (default): Probes **Ego Lite** (`<=350ms`, zero focus steal, native `taskSpace`) first, then optionally falls back to **Chrome/Edge CDP** (`http://127.0.0.1:9222`, unless `WEB_AI_AUTO_CDP=0`).
    - CDP driver creates isolated blank tabs via `Target.createTarget` + `Target.attachToTarget({ flatten: true })` (never mutates existing tabs, never calls `GET /json/new`).
-2. **Two-Tier Safety Policy (`--safety safe|turbo`) & 6 Unbreakable Guardrails**:
-   - **Safe (default)**: `30–45s` jittered cooldown, `12/h` & `50/24h` sliding quota, headless browsers blocked (`HEADLESS_FORBIDDEN_IN_SAFE_MODE`).
-   - **Turbo (`--safety turbo --accept-risk`)**: `0s` cooldown, hard ceiling `60/h` & `250/24h` (never `Infinity`), 30-minute auto-revert TTL lease back to Safe.
-   - Unified atomic `rate-ledger.json` is shared across Safe & Turbo; all safety rejections exit `2` (`PreconditionError`) and **never** increment the circuit breaker.
+3. **Two-Tier Safety Policy (`--safety safe|turbo`) & 6 Unbreakable Guardrails**:
+   - **Safe (default)**: `30–45s` jittered cooldown (elapsed-aware `15–25s` intra-hop pacing), `12/h` & `50/24h` sliding quota, headless browsers blocked (`HEADLESS_FORBIDDEN_IN_SAFE_MODE`).
+   - **Turbo (`--safety turbo --accept-risk`)**: `0s` cooldown (`1–2s` intra-hop settle), hard ceiling `60/h` & `250/24h` (never `Infinity`), 30-minute auto-revert TTL lease back to Safe.
+   - Unified atomic `rate-ledger.json` is shared across Safe & Turbo (every tool hop debits 1 message); all safety rejections exit `2` (`PreconditionError`) and **never** increment the circuit breaker.
    - 6 hard invariants remain enforced even in Turbo: no login/CAPTCHA/429 bypass, per-provider atomic single-flight lock, `realpathSync` file sandbox + credential blacklist, no auto-approval clicking, loopback + CSRF guards on `:3858`, and pure JSON-RPC 2.0 `stdout` on MCP.
-3. **Zero OS Clipboard Contamination**: Uses page-scoped `Page.addScriptToEvaluateOnNewDocument` memory interception with a per-click `nonce`. Never touches `pbpaste`/`pbcopy`.
-4. **Conversation Resume & Deterministic Auto-Routing**: Indexes conversations atomically in `<stateDir>/sessions.json` with deterministic zero-LLM titles, summaries, and CJK/Latin keywords. Always anchors `baseline_turns` before follow-up submission so only the newly generated assistant turn is streamed and extracted.
-5. **Sandboxed Artifact Auto-Downloads**: Captures generated files and high-res images (`>= 256×256`) from the new assistant turn into `<stateDir>/jobs/<jobId>/downloads/` with `realpathSync` containment, filename sanitization, non-executable `0o644` permissions, and SHA-256 verification.
-6. **Exit Code Contract**:
+4. **Zero OS Clipboard Contamination**: Uses page-scoped `Page.addScriptToEvaluateOnNewDocument` memory interception with a per-click `nonce`. Never touches `pbpaste`/`pbcopy`.
+5. **Conversation Resume & Deterministic Auto-Routing**: Indexes conversations atomically in `<stateDir>/sessions.json` with deterministic zero-LLM titles, summaries, and CJK/Latin keywords. Always anchors `baseline_turns` before follow-up submission so only the newly generated assistant turn is streamed and extracted.
+6. **Sandboxed Artifact Auto-Downloads**: Captures generated files and high-res images (`>= 256×256`) from the new assistant turn into `<stateDir>/jobs/<jobId>/downloads/` with `realpathSync` containment, filename sanitization, non-executable `0o644` permissions, and SHA-256 verification.
+7. **Exit Code Contract**:
    - `0`: Completed / OK.
    - `1`: Runtime error (browser crash, DOM selector drift, timeout, auth/CAPTCHA wall).
-   - `2`: Precondition error (invalid flags, safety cooldown/quota, missing `--accept-risk`, session not found/mismatch, disallowed `--file`, `--local-bridge require` when unpaired, invalid adapter, `STATE_VOLUME_UNMOUNTED`). **Never** opens the circuit breaker.
+   - `2`: Precondition error (invalid flags, safety cooldown/quota, missing `--accept-risk`, missing/forbidden `--workspace`, approval conflict/TOCTOU mismatch, session not found/mismatch, disallowed `--file`, `--local-bridge require` when unpaired, invalid adapter, `STATE_VOLUME_UNMOUNTED`). **Never** opens the circuit breaker.
 
 ## CLI Quick Reference
 
@@ -50,6 +55,22 @@ Portable state directory resolution: `--state-dir` → `WEB_AI_SUBAGENT_STATE_DI
 web-ai-subagent --version
 web-ai-subagent doctor --json
 web-ai-subagent doctor --clean --json
+
+# Bidirectional Local Tool & Skill Bridge (opt-in read-only workspace inspection)
+web-ai-subagent tools list --tools readonly --workspace ./my-repo --json
+web-ai-subagent run \
+  --provider deepseek \
+  --tools readonly \
+  --workspace ./my-repo \
+  --allow-skill my-skill \
+  --max-tool-hops 4 \
+  --stream-text \
+  --prompt "Inspect package.json and src/index.mjs and summarize the architecture."
+
+# Resolve a WAITING_HUMAN approval gate (non-read tool)
+web-ai-subagent approve <jobId> <callId> --yes     # approve, re-verify TOCTOU, execute & resume
+web-ai-subagent approve <jobId> <callId> --no      # deny & let model finish gracefully
+web-ai-subagent approve <jobId> <callId> --abort   # abort immediately with zero cloud follow-up
 
 # DeepSeek with DeepThink (深度思考), Web Search (智能搜索), and silent file upload
 web-ai-subagent run \
@@ -83,22 +104,17 @@ web-ai-subagent run --provider deepseek --continue-last --prompt "Add rollback p
 web-ai-subagent run --provider gemini --session <session_id|url|job_id> --prompt "Follow-up" --json
 web-ai-subagent run --provider gemini --route auto --prompt "Continue Q4 architecture" --json
 
-# Manage local conversation sessions
+# Manage local conversation sessions & adapters
 web-ai-subagent sessions list --provider deepseek --json
 web-ai-subagent sessions show <ref> --json
 web-ai-subagent sessions delete <ref> --json
-
-# Inspect & validate ChatAgent adapters (built-in or external WEB_AI_ADAPTERS_DIR)
 web-ai-subagent adapters list --json
-web-ai-subagent adapters validate --json
-web-ai-subagent adapters validate ./my-agent.mjs --json
+web-ai-subagent adapters validate [filePath] --json
 
-# Manage Safe / Turbo guardrails
+# Manage Safe / Turbo guardrails & launch local Web Workbench (:3858)
 web-ai-subagent safety status --json
 web-ai-subagent safety set turbo --accept-risk --json
 web-ai-subagent safety set safe --json
-
-# Launch local Web Workbench (strictly 127.0.0.1 with Host/Origin/Cookie/CSRF gates)
 web-ai-subagent ui --port 3858
 web-ai-subagent serve --port 3858 --allow-dir ~/Projects
 
@@ -112,4 +128,4 @@ web-ai-subagent stats --json
 web-ai-subagent resume --provider deepseek --json
 ```
 
-> **Note**: Both `web-ai-subagent` and `web-ai-research` invoke the same CLI binary; `web-ai-subagent-mcp` launches the portable JSON-RPC 2.0 MCP stdio server.
+> **Note**: Both `web-ai-subagent` and `web-ai-research` invoke the same CLI binary; `web-ai-subagent-mcp` launches the portable JSON-RPC 2.0 MCP stdio server. See [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) for the full bidirectional tool protocol.

@@ -6,6 +6,40 @@ export * from "./ego-runner.mjs";
 export * from "./web-server.mjs";
 export * from "./sessions/index.mjs";
 export * from "./artifacts/index.mjs";
+export * from "./tools/index.mjs";
+export {
+  JOB_STATE_SCHEMA_VERSION,
+  DEFAULT_APPROVAL_TTL_MS,
+  VALID_APPROVAL_DECISIONS,
+  normalizeApprovalDecision,
+  extractCandidateFilePaths,
+  computeFileHashes,
+  verifyBaseFileHashes,
+  buildApprovalPreview,
+  buildPendingApprovalRecord,
+  parkJobForApproval,
+  getJobPendingApproval,
+  resolveJobApproval,
+} from "./tools/approvals.mjs";
+export {
+  DEFAULT_MAX_TOOL_HOPS,
+  MAX_TOOL_HOPS_CEILING,
+  SAFE_INTRA_HOP_MIN_MS,
+  SAFE_INTRA_HOP_MAX_MS,
+  SAFE_INTRA_HOP_FLOOR_MS,
+  TURBO_INTRA_HOP_MIN_MS,
+  TURBO_INTRA_HOP_MAX_MS,
+  computeIntraHopDelayMs,
+  getRemainingProviderQuota,
+  reserveIntraHopSlot,
+  computeTurnDigest,
+  hasTurnBarrierCleared,
+  isTabDetachOrCrashError,
+  createToolLoopState,
+  serializeToolLoopState,
+  evaluateHopOutput,
+  prepareToolLoopSession,
+} from "./tools/loop.mjs";
 export {
   resolveAnchorFilePath,
   readExternalStateAnchor,

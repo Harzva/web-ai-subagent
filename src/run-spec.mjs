@@ -1,4 +1,7 @@
-import { VALID_PROVIDERS } from "./lock-store.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { VALID_PROVIDERS, getRealHome } from "./lock-store.mjs";
 import {
   VALID_DRIVER_KINDS,
   DRIVER_ERROR_CODES,
@@ -45,6 +48,29 @@ export const PRECONDITION_ERROR_CODES = new Set([
   "SESSION_NOT_FOUND",
   "SESSION_PROVIDER_MISMATCH",
   "INVALID_ROUTE_MODE",
+  "INVALID_TOOLS_MODE",
+  "MISSING_WORKSPACE",
+  "FORBIDDEN_WORKSPACE_ROOT",
+  "INVALID_MAX_TOOL_HOPS",
+  "APPROVAL_NOT_FOUND",
+  "APPROVAL_CONFLICT",
+  "INVALID_APPROVAL_DECISION",
+  "ABORTED_BY_HUMAN",
+  "TOCTOU_HASH_MISMATCH",
+  "ERR_TOOL_LOOP_DETECTED",
+  "TOOL_PROTOCOL_ERROR",
+  "TOOL_HOPS_EXCEEDED",
+  "UNCLOSED_TOOL_FENCE",
+  "MULTIPLE_TOOL_CALLS",
+  "MALFORMED_TOOL_JSON",
+  "INVALID_TOOL_ENVELOPE",
+  "INVALID_TOOL_SCHEMA",
+  "MISSING_CALL_ID",
+  "MISSING_TOOL_NAME",
+  "MISSING_HOP_NONCE",
+  "STALE_OR_MISMATCHED_NONCE",
+  "DUPLICATE_CALL_ID",
+  "INVALID_TOOL_ARGS",
   ...Object.values(DRIVER_ERROR_CODES),
   ...Object.values(SAFETY_ERROR_CODES),
 ]);
@@ -81,7 +107,18 @@ export const EVENT_TYPES = Object.freeze({
   SESSION_ROUTED: "SESSION_ROUTED",
   SESSION_RESUMED: "SESSION_RESUMED",
   ARTIFACT_DOWNLOADED: "ARTIFACT_DOWNLOADED",
+  TOOL_CALL: "TOOL_CALL",
+  TOOL_RESULT: "TOOL_RESULT",
+  TOOL_PROTOCOL_ERROR: "TOOL_PROTOCOL_ERROR",
+  TOOL_APPROVAL_REQUIRED: "TOOL_APPROVAL_REQUIRED",
+  TOOL_APPROVAL_RESOLVED: "TOOL_APPROVAL_RESOLVED",
+  TOOL_LOOP_COMPLETED: "TOOL_LOOP_COMPLETED",
 });
+
+export const DEFAULT_MAX_TOOL_HOPS = 4;
+export const MAX_TOOL_HOPS_CEILING = 10;
+const WORKSPACE_FREE_TOOLS = new Set(["skill_list", "skill_read", "skill_aihot", "aihot"]);
+const TOOL_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/i;
 
 export const RUN_PROFILES = Object.freeze({
   standard: Object.freeze({
@@ -207,6 +244,157 @@ export function validateLocalFilePath(rawPath, opts = {}) {
     ...opts,
     errorCode: opts.errorCode || "ERR_FILE_INVALID",
   });
+}
+
+export function normalizeToolsMode(raw) {
+  if (raw === undefined || raw === null || raw === false || raw === "") {
+    return "none";
+  }
+  if (typeof raw !== "string") {
+    throw new PreconditionError(
+      "INVALID_TOOLS_MODE",
+      `Invalid --tools value "${String(raw)}". Expected "none", "readonly", "all", or comma-separated tool names.`
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return "none";
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "readonly" || lower === "all") {
+    return lower;
+  }
+  const parts = trimmed.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    throw new PreconditionError(
+      "INVALID_TOOLS_MODE",
+      `Invalid --tools value "${raw}". Expected "none", "readonly", "all", or comma-separated tool names.`
+    );
+  }
+  const unique = [];
+  const seen = new Set();
+  for (const token of parts) {
+    if (!TOOL_NAME_RE.test(token)) {
+      throw new PreconditionError(
+        "INVALID_TOOLS_MODE",
+        `Invalid tool name "${token}" in --tools "${raw}". Tool names must match /^[a-z][a-z0-9_-]{0,63}$/i.`
+      );
+    }
+    const norm = token.toLowerCase();
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      unique.push(norm);
+    }
+  }
+  return unique.join(",");
+}
+
+export function toolsModeRequiresWorkspace(toolsMode, { allowSkills = [], toolConfig = null } = {}) {
+  if (!toolsMode || toolsMode === "none") return false;
+  if (toolsMode === "readonly" || toolsMode === "all") {
+    const hasNonWorkspaceSource = (Array.isArray(allowSkills) && allowSkills.length > 0) || Boolean(toolConfig);
+    return !hasNonWorkspaceSource;
+  }
+  const parts = String(toolsMode)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return parts.some((name) => !WORKSPACE_FREE_TOOLS.has(name));
+}
+
+function realpathSafe(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export function normalizeWorkspaceRoot(rawWorkspace, { required = false } = {}) {
+  const hasVal = rawWorkspace !== undefined && rawWorkspace !== null && String(rawWorkspace).trim() !== "";
+  if (!hasVal) {
+    if (required) {
+      throw new PreconditionError(
+        "MISSING_WORKSPACE",
+        "Workspace tools are enabled, so --workspace <dir> is required (filesystem root and home directory are forbidden)."
+      );
+    }
+    return null;
+  }
+  if (typeof rawWorkspace !== "string") {
+    throw new PreconditionError("MISSING_WORKSPACE", "Invalid --workspace value; expected a directory path.");
+  }
+  const resolved = path.resolve(rawWorkspace.trim());
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new PreconditionError(
+      "MISSING_WORKSPACE",
+      `Workspace directory does not exist: ${resolved}`
+    );
+  }
+  if (!stat.isDirectory()) {
+    throw new PreconditionError(
+      "MISSING_WORKSPACE",
+      `Workspace path is not a directory: ${resolved}`
+    );
+  }
+  const canonical = fs.realpathSync(resolved);
+  const parsedRoot = path.parse(canonical).root;
+  if (canonical === parsedRoot || canonical === "/") {
+    throw new PreconditionError(
+      "FORBIDDEN_WORKSPACE_ROOT",
+      `Refusing to use filesystem root "${canonical}" as --workspace.`
+    );
+  }
+  const forbiddenHomes = new Set([realpathSafe(os.homedir())]);
+  try {
+    const rh = getRealHome();
+    if (rh) forbiddenHomes.add(realpathSafe(rh));
+  } catch {
+    // ignore
+  }
+  if (forbiddenHomes.has(canonical)) {
+    throw new PreconditionError(
+      "FORBIDDEN_WORKSPACE_ROOT",
+      `Refusing to use home directory "${canonical}" as --workspace. Point --workspace to a specific project directory.`
+    );
+  }
+  return canonical;
+}
+
+export function normalizeMaxToolHops(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return DEFAULT_MAX_TOOL_HOPS;
+  }
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1 || num > MAX_TOOL_HOPS_CEILING) {
+    throw new PreconditionError(
+      "INVALID_MAX_TOOL_HOPS",
+      `Invalid --max-tool-hops "${raw}". Expected an integer between 1 and ${MAX_TOOL_HOPS_CEILING}.`
+    );
+  }
+  return num;
+}
+
+function normalizeStringList(raw, { resolvePaths = false } = {}) {
+  if (raw === undefined || raw === null || raw === false || raw === "") return [];
+  const items = Array.isArray(raw)
+    ? raw.flatMap((v) => (typeof v === "string" ? v.split(",") : []))
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const trimmed = String(item || "").trim();
+    if (!trimmed) continue;
+    const finalVal = resolvePaths ? path.resolve(trimmed) : trimmed;
+    if (!seen.has(finalVal)) {
+      seen.add(finalVal);
+      out.push(finalVal);
+    }
+  }
+  return out;
 }
 
 function validateCdpUrl(rawCdpUrl) {
@@ -373,6 +561,28 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
       ? false
       : true;
 
+  // v2.3.0 opt-in whitelisted local skill & tool-call loop options
+  const tools = normalizeToolsMode(raw.tools);
+  const skillDirs = normalizeStringList(
+    raw.skillDirs ?? raw["skill-dirs"] ?? raw.skill_dirs ?? raw.skill,
+    { resolvePaths: true }
+  );
+  const allowSkills = normalizeStringList(
+    raw.allowSkills ?? raw["allow-skill"] ?? raw.allow_skill ?? raw.allowSkill,
+    { resolvePaths: false }
+  );
+  const rawToolConfig = raw.toolConfig ?? raw["tool-config"] ?? raw.tool_config ?? null;
+  const toolConfig =
+    typeof rawToolConfig === "string" && rawToolConfig.trim()
+      ? path.resolve(rawToolConfig.trim())
+      : null;
+  const workspace = normalizeWorkspaceRoot(raw.workspace ?? null, {
+    required: toolsModeRequiresWorkspace(tools, { allowSkills, toolConfig }),
+  });
+  const maxToolHops = normalizeMaxToolHops(
+    raw.maxToolHops ?? raw["max-tool-hops"] ?? raw.max_tool_hops
+  );
+
   const profile = RUN_PROFILES[mode] || RUN_PROFILES.standard;
   const timeoutSec = Number(raw.timeoutSec ?? raw["timeout-sec"] ?? raw.timeout_sec) > 0
     ? Number(raw.timeoutSec ?? raw["timeout-sec"] ?? raw.timeout_sec)
@@ -398,6 +608,12 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
     topic,
     route,
     downloadArtifacts,
+    tools,
+    workspace,
+    skillDirs,
+    allowSkills,
+    maxToolHops,
+    toolConfig,
     files: validatedFiles,
     filePaths: validatedFiles.map((f) => f.path),
     timeoutSec,

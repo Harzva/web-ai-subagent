@@ -1,7 +1,7 @@
 {
   "name": "web-ai-subagent",
-  "version": "2.2.0",
-  "description": "Use your logged-in Gemini, ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents (Ego Lite default + Chrome/Edge CDP, session resume/auto-routing, artifact downloads, Safe/Turbo guardrails, DevSpace telemetry & USD savings).",
+  "version": "2.3.0",
+  "description": "Use your logged-in Gemini, ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents (Ego Lite default + Chrome/Edge CDP, bidirectional whitelisted local tool/skill bridge, session resume/auto-routing, artifact downloads, Safe/Turbo guardrails, DevSpace telemetry & USD savings).",
   "type": "module",
   "license": "MIT",
   "author": "Harzva",
@@ -33,7 +33,8 @@
     "./sessions": "./src/sessions/index.mjs",
     "./artifacts": "./src/artifacts/index.mjs",
     "./adapters": "./src/adapters/index.mjs",
-    "./adapters/contract": "./src/adapters/contract.mjs"
+    "./adapters/contract": "./src/adapters/contract.mjs",
+    "./tools": "./src/tools/index.mjs"
   },
   "bin": {
     "web-ai-subagent": "./bin/cli.mjs",
@@ -60,6 +61,7 @@
   "keywords": [
     "ai",
     "subagent",
+    "tool-calling",
     "mcp",
     "mcp-app",
     "agent-skill",

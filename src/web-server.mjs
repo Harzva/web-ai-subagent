@@ -62,6 +62,7 @@ const HTML_PATH = path.resolve(__dirname, "./web-ui.html");
 const EMBED_HTML_PATH = path.resolve(__dirname, "./embed-card.html");
 
 const JOB_ID_RE = /^[a-zA-Z0-9_-]{4,120}$/;
+const CALL_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
 const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
 const PNG_NAME_RE = /^[a-zA-Z0-9._-]+\.png$/;
 
@@ -123,6 +124,32 @@ async function loadArtifactsModule() {
   try {
     _artifactsMod = await import(pathToFileURL(artifactsFile).href);
     return _artifactsMod;
+  } catch {
+    return null;
+  }
+}
+
+let _toolsMod = undefined;
+async function loadToolsModule() {
+  if (_toolsMod) return _toolsMod;
+  const toolsFile = path.join(__dirname, "tools", "index.mjs");
+  if (!fs.existsSync(toolsFile)) return null;
+  try {
+    _toolsMod = await import(pathToFileURL(toolsFile).href);
+    return _toolsMod;
+  } catch {
+    return null;
+  }
+}
+
+let _approvalsMod = undefined;
+async function loadApprovalsModule() {
+  if (_approvalsMod) return _approvalsMod;
+  const approvalsFile = path.join(__dirname, "tools", "approvals.mjs");
+  if (!fs.existsSync(approvalsFile)) return null;
+  try {
+    _approvalsMod = await import(pathToFileURL(approvalsFile).href);
+    return _approvalsMod;
   } catch {
     return null;
   }
@@ -429,10 +456,205 @@ function runSafeStagingCleanup(stateDir) {
   return null;
 }
 
+function extractToolLoopMeta(stateObj, resultObj = null) {
+  const toolHops = Array.isArray(resultObj?.tool_hops)
+    ? resultObj.tool_hops
+    : Array.isArray(resultObj?.toolHops)
+      ? resultObj.toolHops
+      : Array.isArray(stateObj?.tool_hops)
+        ? stateObj.tool_hops
+        : Array.isArray(stateObj?.toolHops)
+          ? stateObj.toolHops
+          : [];
+  const rawHopCount =
+    resultObj?.hop_count ??
+    resultObj?.hopCount ??
+    stateObj?.hop_count ??
+    stateObj?.hopCount ??
+    toolHops.length;
+  const hopCount = Number.isFinite(Number(rawHopCount)) ? Number(rawHopCount) : toolHops.length;
+  const rawRedactions =
+    resultObj?.redactions_count ??
+    resultObj?.redactionsCount ??
+    stateObj?.redactions_count ??
+    stateObj?.redactionsCount ??
+    toolHops.reduce((acc, h) => acc + (Number(h?.redactions_count ?? h?.redactionsCount) || 0), 0);
+  const redactionsCount = Number.isFinite(Number(rawRedactions)) ? Number(rawRedactions) : 0;
+  const pendingApproval = stateObj?.pending_approval ?? stateObj?.pendingApproval ?? null;
+  return {
+    tool_hops: toolHops,
+    hop_count: hopCount,
+    redactions_count: redactionsCount,
+    pending_approval: pendingApproval,
+  };
+}
+
+const TOOL_PRESETS_CATALOG = [
+  {
+    id: "none",
+    label: "关闭 (none)",
+    description: "默认关闭本地工具桥接，仅运行标准网页子代理会话。",
+  },
+  {
+    id: "readonly",
+    label: "只读工作区 (readonly)",
+    description: "开放受沙箱约束的只读工具（fs_list / fs_read / fs_grep、受控 skill_list / skill_read 及只读探测预设）。",
+  },
+  {
+    id: "all",
+    label: "全部受控 (all)",
+    description: "包含只读工具与用户 tool-bridge.json 中声明的扩展工具；任何 write/exec 调用强制进入 WAITING_HUMAN 人工审批门禁。",
+  },
+];
+
+const FALLBACK_BUILTIN_TOOLS = [
+  { name: "fs_list", risk: "read", category: "builtin-fs", description: "列出工作区目录文件（跳过 .git / node_modules 与目录符号链接）" },
+  { name: "fs_read", risk: "read", category: "builtin-fs", description: "按行读取工作区文本文件（凭证路径阻断 + 预出站密钥脱敏）" },
+  { name: "fs_grep", risk: "read", category: "builtin-fs", description: "工作区关键字/受控正则检索（2000ms 防 ReDoS 截断）" },
+  { name: "skill_list", risk: "read", category: "skills", description: "列出本次显式 --allow-skill 授权的本地技能" },
+  { name: "skill_read", risk: "read", category: "skills", description: "读取已授权技能的 SKILL.md 与 references/** 文档" },
+];
+
+async function listToolsSafe({ toolsMode, workspace, allowSkills, skillDirs, toolConfigPath } = {}) {
+  const mod = await loadToolsModule();
+  if (mod && typeof mod.createToolRegistry === "function") {
+    try {
+      const mode = toolsMode && toolsMode !== "none" ? toolsMode : "readonly";
+      const registry = mod.createToolRegistry({
+        toolsMode: mode,
+        workspace: workspace || undefined,
+        allowSkills: Array.isArray(allowSkills) ? allowSkills : [],
+        skillDirs: Array.isArray(skillDirs) ? skillDirs : [],
+        toolConfigPath: toolConfigPath || undefined,
+      });
+      const specs = typeof registry?.listToolSpecs === "function"
+        ? registry.listToolSpecs()
+        : Array.isArray(registry?.tools)
+          ? registry.tools.map((t) => ({
+              name: t.name,
+              description: t.description || "",
+              risk: t.risk || "read",
+              schema: t.schema || null,
+            }))
+          : [];
+      return {
+        source: "registry",
+        enabled: Boolean(registry?.enabled),
+        workspace: registry?.wsRoot || workspace || null,
+        presets: TOOL_PRESETS_CATALOG,
+        tools: specs.length > 0 ? specs : FALLBACK_BUILTIN_TOOLS,
+      };
+    } catch (err) {
+      // If workspace was omitted and registry requires it, return catalog + optional bridge probe cleanly
+      const bridgeTools = [];
+      if (typeof mod.loadBridgeConfig === "function") {
+        try {
+          const cfg = mod.loadBridgeConfig({ toolConfigPath: toolConfigPath || undefined });
+          if (Array.isArray(cfg?.tools)) {
+            for (const bt of cfg.tools) {
+              bridgeTools.push({
+                name: bt.name,
+                risk: bt.risk || "exec",
+                category: "bridge",
+                description: bt.description || "",
+                available: bt.available !== false,
+              });
+            }
+          }
+        } catch {
+          // ignore probe error
+        }
+      }
+      return {
+        source: "catalog",
+        enabled: false,
+        workspace: workspace || null,
+        notice: err?.message || null,
+        presets: TOOL_PRESETS_CATALOG,
+        tools: [...FALLBACK_BUILTIN_TOOLS, ...bridgeTools],
+      };
+    }
+  }
+  return {
+    source: "fallback",
+    enabled: false,
+    workspace: workspace || null,
+    presets: TOOL_PRESETS_CATALOG,
+    tools: FALLBACK_BUILTIN_TOOLS,
+  };
+}
+
+async function resolveApprovalSafe(stateDir, jobId, callId, { decision, actor = "workbench" } = {}) {
+  const normDecision =
+    decision === "yes" ? "approve" : decision === "no" ? "deny" : String(decision || "").trim().toLowerCase();
+  if (!["approve", "deny", "abort"].includes(normDecision)) {
+    throw new PreconditionError("INVALID_DECISION", `decision must be one of: approve, deny, abort (got "${decision || ""}")`);
+  }
+
+  const mod = await loadApprovalsModule();
+  if (mod && typeof mod.resolveJobApproval === "function") {
+    return mod.resolveJobApproval(stateDir, jobId, callId, { decision: normDecision, actor });
+  }
+
+  // Minimal atomic CAS fallback only if src/tools/approvals.mjs is not yet present on disk
+  const st = reapJobIfZombie(stateDir, jobId);
+  if (!st) {
+    throw new PreconditionError("JOB_NOT_FOUND", `Job not found: ${jobId}`);
+  }
+  const pending = st.pending_approval || st.pendingApproval || null;
+  const pendingCallId = pending?.call_id || pending?.callId || null;
+  if (!pending || pendingCallId !== callId) {
+    if (st.status !== "waiting_human") {
+      throw new PreconditionError("APPROVAL_CONFLICT", `Job ${jobId} is not awaiting approval (status=${st.status})`);
+    }
+    throw new PreconditionError("APPROVAL_NOT_FOUND", `Approval call not found: ${callId}`);
+  }
+  if (st.status !== "waiting_human" || (pending.status && pending.status !== "pending" && pending.status !== "waiting_human")) {
+    throw new PreconditionError("APPROVAL_CONFLICT", `Approval ${callId} has already been resolved or job is no longer waiting_human`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const { jobDir } = getJobPaths(stateDir, jobId);
+  const resolvedPending = {
+    ...pending,
+    status: normDecision === "approve" ? "approved" : normDecision === "deny" ? "denied" : "aborted",
+    decision: normDecision,
+    actor,
+    resolved_at: nowIso,
+  };
+
+  if (normDecision === "abort") {
+    const nextState = {
+      ...st,
+      status: "aborted",
+      phase: "aborted_by_human",
+      reason: "ABORTED_BY_HUMAN",
+      pending_approval: resolvedPending,
+      completed_at: nowIso,
+      updated_at: nowIso,
+    };
+    writeJobState(stateDir, jobId, nextState);
+    appendEvent(jobDir, "TOOL_APPROVAL_RESOLVED", { call_id: callId, tool: pending.tool || null, decision: "abort", actor });
+    return { ok: true, job_id: jobId, call_id: callId, decision: "abort", status: "aborted", state: nextState };
+  }
+
+  const nextState = {
+    ...st,
+    status: normDecision === "approve" ? "executing" : "running",
+    phase: normDecision === "approve" ? "tool_executing" : "tool_denied_resuming",
+    pending_approval: resolvedPending,
+    updated_at: nowIso,
+  };
+  writeJobState(stateDir, jobId, nextState);
+  appendEvent(jobDir, "TOOL_APPROVAL_RESOLVED", { call_id: callId, tool: pending.tool || null, decision: normDecision, actor });
+  return { ok: true, job_id: jobId, call_id: callId, decision: normDecision, status: nextState.status, state: nextState };
+}
+
 function isTerminalStatus(status) {
   return (
     TERMINAL_STATUSES.has(status) ||
     status === "aborted" ||
+    status === "aborted_by_human" ||
     status === "failed_precondition"
   );
 }
@@ -759,6 +981,49 @@ function appendSessionAndArtifactCliArgs(args, spec, rawBody = {}) {
         : rawBody.downloadArtifacts;
   if (downloadArtifacts === false) {
     args.push("--no-download-artifacts");
+  }
+}
+
+function appendToolsCliArgs(args, spec, rawBody = {}) {
+  const tools = spec?.tools ?? rawBody.tools;
+  if (typeof tools === "string" && tools.trim() && tools.trim().toLowerCase() !== "none") {
+    args.push("--tools", tools.trim());
+  }
+  const workspace = spec?.workspace ?? rawBody.workspace;
+  if (typeof workspace === "string" && workspace.trim()) {
+    args.push("--workspace", workspace.trim());
+  }
+  const rawSkillDirs = Array.isArray(spec?.skillDirs)
+    ? spec.skillDirs
+    : Array.isArray(rawBody.skill_dirs ?? rawBody.skillDirs)
+      ? (rawBody.skill_dirs ?? rawBody.skillDirs)
+      : typeof rawBody.skill === "string" && rawBody.skill.trim()
+        ? [rawBody.skill.trim()]
+        : [];
+  for (const sd of rawSkillDirs) {
+    const s = String(sd || "").trim();
+    if (s) args.push("--skill", s);
+  }
+  const rawAllowSkills = Array.isArray(spec?.allowSkills)
+    ? spec.allowSkills
+    : Array.isArray(rawBody.allow_skills ?? rawBody.allowSkills)
+      ? (rawBody.allow_skills ?? rawBody.allowSkills)
+      : typeof (rawBody.allow_skill ?? rawBody.allowSkill) === "string"
+        ? String(rawBody.allow_skill ?? rawBody.allowSkill)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+  if (rawAllowSkills.length > 0) {
+    args.push("--allow-skill", rawAllowSkills.join(","));
+  }
+  const maxToolHops = Number(spec?.maxToolHops ?? rawBody.max_tool_hops ?? rawBody.maxToolHops);
+  if (Number.isInteger(maxToolHops) && maxToolHops >= 1 && maxToolHops <= 10) {
+    args.push("--max-tool-hops", String(maxToolHops));
+  }
+  const toolConfig = spec?.toolConfig ?? rawBody.tool_config ?? rawBody.toolConfig;
+  if (typeof toolConfig === "string" && toolConfig.trim()) {
+    args.push("--tool-config", toolConfig.trim());
   }
 }
 
@@ -1119,12 +1384,14 @@ export function createWebServer({
         return;
       }
 
-      // Enforce Origin + war_sid Cookie + X-Workbench-Token on ALL state-changing routes (POST / DELETE / PUT / PATCH)
+      // Enforce Origin + war_sid Cookie + X-Workbench-Token (or X-WebAI-CSRF) on ALL state-changing routes (POST / DELETE / PUT / PATCH)
       const isMutatingMethod =
         req.method === "POST" ||
         req.method === "DELETE" ||
         req.method === "PUT" ||
         req.method === "PATCH";
+      const isApprovalRoute =
+        req.method === "POST" && /^\/api\/jobs\/[^/]+\/approvals\/[^/]+$/.test(pathname);
       if (isMutatingMethod && pathname.startsWith("/api/")) {
         if (!isCanonicalOrigin(req.headers.origin, actualPort)) {
           sendJson(res, 403, {
@@ -1133,18 +1400,50 @@ export function createWebServer({
           });
           return;
         }
+        if (isApprovalRoute) {
+          const sfs = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+          if (sfs !== "same-origin") {
+            sendJson(res, 403, {
+              ok: false,
+              error: {
+                code: "FORBIDDEN_SEC_FETCH_SITE",
+                message: "Approval endpoint requires Sec-Fetch-Site: same-origin",
+              },
+            });
+            return;
+          }
+          const ct = String(req.headers["content-type"] || "").trim().toLowerCase();
+          if (!ct.includes("application/json")) {
+            sendJson(res, 415, {
+              ok: false,
+              error: {
+                code: "UNSUPPORTED_MEDIA_TYPE",
+                message: "Approval endpoint requires Content-Type: application/json",
+              },
+            });
+            return;
+          }
+        }
         if (!hasValidSessionCookie(req, token)) {
-          sendJson(res, 401, {
+          sendJson(res, isApprovalRoute ? 403 : 401, {
             ok: false,
-            error: { code: "UNAUTHORIZED_SESSION", message: "Missing or invalid war_sid cookie" },
+            error: {
+              code: isApprovalRoute ? "FORBIDDEN_SESSION" : "UNAUTHORIZED_SESSION",
+              message: "Missing or invalid war_sid cookie",
+            },
           });
           return;
         }
-        const headerToken = String(req.headers["x-workbench-token"] || "");
+        const headerToken = String(
+          req.headers["x-workbench-token"] || req.headers["x-webai-csrf"] || ""
+        );
         if (!safeTokenMatch(headerToken, token)) {
-          sendJson(res, 401, {
+          sendJson(res, isApprovalRoute ? 403 : 401, {
             ok: false,
-            error: { code: "UNAUTHORIZED_TOKEN", message: "Missing or invalid X-Workbench-Token header" },
+            error: {
+              code: isApprovalRoute ? "FORBIDDEN_CSRF" : "UNAUTHORIZED_TOKEN",
+              message: "Missing or invalid X-Workbench-Token / X-WebAI-CSRF header",
+            },
           });
           return;
         }
@@ -1154,6 +1453,25 @@ export function createWebServer({
       if (req.method === "GET" && pathname === "/api/doctor") {
         const doctorPayload = await buildDoctorPayload(resolvedStateDir);
         sendJson(res, 200, { boot_id: bootId, ...doctorPayload });
+        return;
+      }
+
+      // 2-tools. Tools & Presets Catalog: GET /api/tools
+      if (req.method === "GET" && pathname === "/api/tools") {
+        const toolsMode = String(url.searchParams.get("tools") || "readonly").trim();
+        const workspace = String(url.searchParams.get("workspace") || "").trim();
+        const allowSkillParam = String(url.searchParams.get("allow_skill") || url.searchParams.get("allowSkills") || "").trim();
+        const allowSkills = allowSkillParam
+          ? allowSkillParam.split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
+        const toolConfigPath = String(url.searchParams.get("tool_config") || "").trim();
+        const payload = await listToolsSafe({
+          toolsMode,
+          workspace: workspace || undefined,
+          allowSkills,
+          toolConfigPath: toolConfigPath || undefined,
+        });
+        sendJson(res, 200, { ok: true, boot_id: bootId, ...payload });
         return;
       }
 
@@ -1463,38 +1781,44 @@ export function createWebServer({
         if (providerFilter && ALL_PROVIDERS.has(providerFilter)) {
           jobs = jobs.filter((j) => j.provider === providerFilter);
         }
-        const enriched = jobs.slice(0, limit).map((j) => ({
-          job_id: j.job_id,
-          provider: j.provider,
-          mode: j.mode,
-          driver: j.driver || null,
-          safety_mode: j.safety_mode || j.safety || null,
-          model: j.model || null,
-          model_active: j.model_active || null,
-          thinking: j.thinking || null,
-          local_bridge: j.local_bridge || null,
-          local_bridge_status: j.local_bridge_status || null,
-          local_bridge_device: j.local_bridge_device || null,
-          files: Array.isArray(j.files) ? j.files : [],
-          on_approval: j.on_approval || null,
-          source: j.source || null,
-          session: j.session || null,
-          downloaded_files: Array.isArray(j.downloaded_files) ? j.downloaded_files : [],
-          status: j.status,
-          phase: j.phase || j.status,
-          char_count: j.char_count || 0,
-          extraction_mode: j.extraction_mode || null,
-          elapsed_sec: computeElapsedSec(j),
-          created_at: j.created_at,
-          completed_at: j.completed_at || null,
-          needs_human_reason: j.needs_human_reason || null,
-          search_quota_warning: Boolean(j.search_quota_warning),
-          turn_render_png: j.turn_render_png || null,
-          telemetry_summary: j.telemetry_summary || null,
-          saved_usd_est: j.saved_usd_est ?? j.telemetry_summary?.saved_usd_est ?? null,
-          error: j.error || null,
-          prompt_preview: readPromptPreview(resolvedStateDir, j.job_id),
-        }));
+        const enriched = jobs.slice(0, limit).map((j) => {
+          const toolMeta = extractToolLoopMeta(j);
+          return {
+            job_id: j.job_id,
+            provider: j.provider,
+            mode: j.mode,
+            driver: j.driver || null,
+            safety_mode: j.safety_mode || j.safety || null,
+            model: j.model || null,
+            model_active: j.model_active || null,
+            thinking: j.thinking || null,
+            local_bridge: j.local_bridge || null,
+            local_bridge_status: j.local_bridge_status || null,
+            local_bridge_device: j.local_bridge_device || null,
+            tools: j.tools || "none",
+            workspace: j.workspace || null,
+            files: Array.isArray(j.files) ? j.files : [],
+            on_approval: j.on_approval || null,
+            source: j.source || null,
+            session: j.session || null,
+            downloaded_files: Array.isArray(j.downloaded_files) ? j.downloaded_files : [],
+            ...toolMeta,
+            status: j.status,
+            phase: j.phase || j.status,
+            char_count: j.char_count || 0,
+            extraction_mode: j.extraction_mode || null,
+            elapsed_sec: computeElapsedSec(j),
+            created_at: j.created_at,
+            completed_at: j.completed_at || null,
+            needs_human_reason: j.needs_human_reason || null,
+            search_quota_warning: Boolean(j.search_quota_warning),
+            turn_render_png: j.turn_render_png || null,
+            telemetry_summary: j.telemetry_summary || null,
+            saved_usd_est: j.saved_usd_est ?? j.telemetry_summary?.saved_usd_est ?? null,
+            error: j.error || null,
+            prompt_preview: readPromptPreview(resolvedStateDir, j.job_id),
+          };
+        });
         sendJson(res, 200, { ok: true, boot_id: bootId, count: enriched.length, jobs: enriched });
         return;
       }
@@ -1528,6 +1852,20 @@ export function createWebServer({
             combinedPaths.push(s);
           }
 
+          const rawAllowSkills = Array.isArray(body.allow_skills ?? body.allowSkills)
+            ? (body.allow_skills ?? body.allowSkills)
+            : typeof (body.allow_skill ?? body.allowSkill) === "string"
+              ? String(body.allow_skill ?? body.allowSkill)
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : [];
+          const rawSkillDirs = Array.isArray(body.skill_dirs ?? body.skillDirs)
+            ? (body.skill_dirs ?? body.skillDirs)
+            : typeof body.skill === "string" && body.skill.trim()
+              ? [body.skill.trim()]
+              : [];
+
           spec = normalizeRunSpec(
             {
               ...body,
@@ -1535,6 +1873,12 @@ export function createWebServer({
               acceptRisk: Boolean(body.accept_risk ?? body.acceptRisk),
               continueLast: Boolean(body.continue_last ?? body.continueLast),
               downloadArtifacts: body.download_artifacts ?? body.downloadArtifacts,
+              tools: body.tools,
+              workspace: body.workspace,
+              skillDirs: rawSkillDirs,
+              allowSkills: rawAllowSkills,
+              maxToolHops: body.max_tool_hops ?? body.maxToolHops,
+              toolConfig: body.tool_config ?? body.toolConfig,
               provider: body.provider || "gemini",
               files: combinedPaths,
               source: "workbench",
@@ -1601,6 +1945,7 @@ export function createWebServer({
         }
         appendDriverAndSafetyCliArgs(args, spec, body);
         appendSessionAndArtifactCliArgs(args, spec, body);
+        appendToolsCliArgs(args, spec, body);
         for (const fp of spec.filePaths) {
           args.push("--file", fp);
         }
@@ -1711,6 +2056,82 @@ export function createWebServer({
           alert: alertRes,
         });
         return;
+      }
+
+      // 8b. Human Approval Gate Resolution: POST /api/jobs/:jobId/approvals/:callId
+      const approvalMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/approvals\/([^/]+)$/);
+      if (req.method === "POST" && approvalMatch) {
+        const jobId = decodeURIComponent(approvalMatch[1]);
+        const callId = decodeURIComponent(approvalMatch[2]);
+        if (!JOB_ID_RE.test(jobId)) {
+          sendJson(res, 400, { ok: false, error: { code: "INVALID_JOB_ID", message: "Invalid job id" } });
+          return;
+        }
+        if (!CALL_ID_RE.test(callId)) {
+          sendJson(res, 400, { ok: false, error: { code: "INVALID_CALL_ID", message: "Invalid call id" } });
+          return;
+        }
+        let body;
+        try {
+          body = await readBodyJson(req);
+        } catch (err) {
+          sendJson(res, 400, {
+            ok: false,
+            error: { code: "INVALID_JSON", message: err?.message || "Invalid JSON body" },
+          });
+          return;
+        }
+        const decision = String(body?.decision || "").trim().toLowerCase();
+        try {
+          const resultObj = await resolveApprovalSafe(resolvedStateDir, jobId, callId, {
+            decision,
+            actor: "workbench",
+          });
+          sendJson(res, 200, {
+            ok: true,
+            boot_id: bootId,
+            job_id: jobId,
+            call_id: callId,
+            ...resultObj,
+          });
+          return;
+        } catch (err) {
+          const code = String(err?.code || "");
+          if (code === "APPROVAL_CONFLICT" || code === "TOCTOU_HASH_MISMATCH") {
+            sendJson(res, 409, {
+              ok: false,
+              error: {
+                code,
+                message: err.message || "Approval conflict",
+                category: err.category || "PRECONDITION_ERROR",
+              },
+            });
+            return;
+          }
+          if (code === "JOB_NOT_FOUND" || code === "APPROVAL_NOT_FOUND") {
+            sendJson(res, 404, {
+              ok: false,
+              error: {
+                code,
+                message: err.message || "Job or approval call not found",
+                category: err.category || "PRECONDITION_ERROR",
+              },
+            });
+            return;
+          }
+          if (err instanceof PreconditionError || err?.category === "PRECONDITION_ERROR") {
+            sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: code || "PRECONDITION_ERROR",
+                message: err.message || "Invalid approval request",
+                category: "PRECONDITION_ERROR",
+              },
+            });
+            return;
+          }
+          throw err;
+        }
       }
 
       // 9. SSE real-time stream for a job: GET /api/jobs/:jobId/stream
@@ -1824,12 +2245,16 @@ export function createWebServer({
               citations,
               debugImages,
             });
+            const toolMeta = extractToolLoopMeta(cur, resDoc);
             sendSse("done", {
               boot_id: bootId,
               state: cur,
               session: resDoc?.session || cur.session || null,
               downloaded_files: downloadedFiles,
-              result: resDoc ? { ...resDoc, markdown: cleanedMd, citations, telemetry, downloaded_files: downloadedFiles } : null,
+              ...toolMeta,
+              result: resDoc
+                ? { ...resDoc, markdown: cleanedMd, citations, telemetry, downloaded_files: downloadedFiles, ...toolMeta }
+                : null,
               telemetry,
               debug_images: debugImages,
             });
@@ -1859,6 +2284,7 @@ export function createWebServer({
           drain();
           const cur = reapJobIfZombie(resolvedStateDir, jobId);
           if (cur) {
+            const toolMeta = extractToolLoopMeta(cur);
             sendSse("state", {
               boot_id: bootId,
               status: cur.status,
@@ -1870,6 +2296,7 @@ export function createWebServer({
               local_bridge_status: cur.local_bridge_status || null,
               local_bridge_device: cur.local_bridge_device || null,
               session: cur.session || null,
+              ...toolMeta,
               needs_human_reason: cur.needs_human_reason || null,
               search_quota_warning: Boolean(cur.search_quota_warning),
               error: cur.error || null,
@@ -2033,16 +2460,18 @@ export function createWebServer({
           debugImages,
         });
         const sessionObj = result?.session || st.session || null;
+        const toolMeta = extractToolLoopMeta(st, result);
         sendJson(res, 200, {
           ok: true,
           boot_id: bootId,
-          state: { ...st, elapsed_sec: computeElapsedSec(st) },
+          state: { ...st, ...toolMeta, elapsed_sec: computeElapsedSec(st) },
           session: sessionObj,
           downloaded_files: downloadedFiles,
+          ...toolMeta,
           prompt,
           markdown,
           result: result
-            ? { ...result, markdown, citations: cleanCitations, telemetry, session: sessionObj, downloaded_files: downloadedFiles }
+            ? { ...result, markdown, citations: cleanCitations, telemetry, session: sessionObj, downloaded_files: downloadedFiles, ...toolMeta }
             : null,
           telemetry,
           events,

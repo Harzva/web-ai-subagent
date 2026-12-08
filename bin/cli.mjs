@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
@@ -67,6 +68,9 @@ const BOOLEAN_FLAGS = new Set([
   "continue-last",
   "no-download-artifacts",
   "all",
+  "yes",
+  "no",
+  "abort",
   "clean",
   "json",
   "stream",
@@ -77,7 +81,7 @@ const BOOLEAN_FLAGS = new Set([
   "wechat-alert",
 ]);
 
-const REPEATABLE_FLAGS = new Set(["file", "allow-dir"]);
+const REPEATABLE_FLAGS = new Set(["file", "allow-dir", "skill", "allow-skill"]);
 const VALID_ROUTE_MODES = new Set(["new", "auto"]);
 
 function readPackageMeta() {
@@ -137,6 +141,8 @@ function parseArgs(argv) {
   const flags = {
     file: [],
     "allow-dir": [],
+    skill: [],
+    "allow-skill": [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -197,6 +203,9 @@ Usage:
   web-ai-subagent submit --provider <gemini|chatgpt|deepseek> [--model <name>]
                          [--task | --deep-research | --search]
                          [--thinking <on|low|medium|high|off>]
+                         [--tools <none|readonly|all|csv>] [--workspace <dir>]
+                         [--skill <dir>]... [--allow-skill <csv>]...
+                         [--max-tool-hops <1..10>] [--tool-config <path>]
                          [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
                          [--no-download-artifacts]
                          [--driver <auto|ego|cdp>] [--cdp-url <url>] [--headless]
@@ -212,6 +221,9 @@ Usage:
   web-ai-subagent run --provider <gemini|chatgpt|deepseek> [--model <name>]
                       [--task | --deep-research | --search]
                       [--thinking <on|low|medium|high|off>]
+                      [--tools <none|readonly|all|csv>] [--workspace <dir>]
+                      [--skill <dir>]... [--allow-skill <csv>]...
+                      [--max-tool-hops <1..10>] [--tool-config <path>]
                       [--session <ref> | --continue-last] [--topic <key>] [--route <new|auto>]
                       [--no-download-artifacts]
                       [--driver <auto|ego|cdp>] [--cdp-url <url>] [--headless]
@@ -222,6 +234,10 @@ Usage:
                       (--prompt <text> | --prompt-file <path>)
                       [--idempotency-key <key>] [--timeout-sec <n>] [--meta-json <json>]
                       [--stream | --stream-text] [--state-dir <dir>] [--json]
+
+  web-ai-subagent approve <jobId> <callId> (--yes | --no | --abort) [--state-dir <dir>] [--json]
+  web-ai-subagent tools list [--tools <none|readonly|all|csv>] [--workspace <dir>]
+                             [--skill <dir>]... [--allow-skill <csv>]... [--tool-config <path>] [--json]
 
   web-ai-subagent compare [--providers <gemini,chatgpt,deepseek> | --all]
                           [--model <geminiModel>] [--thinking <on|low|medium|high|off>]
@@ -394,6 +410,47 @@ function validateDriverSafetyAndSessionFlags(flags) {
       ? false
       : true;
 
+  const rawTools = flags.tools === true ? "" : flags.tools;
+  const tools =
+    rawTools !== undefined && rawTools !== null && String(rawTools).trim() !== ""
+      ? String(rawTools).trim()
+      : "none";
+  const workspace = typeof flags.workspace === "string" && flags.workspace.trim() ? flags.workspace.trim() : null;
+  const skillDirs = Array.isArray(flags.skill)
+    ? flags.skill.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+  const allowSkills = Array.isArray(flags["allow-skill"])
+    ? flags["allow-skill"]
+        .flatMap((entry) => String(entry || "").split(","))
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  let maxToolHops = 4;
+  if (flags["max-tool-hops"] !== undefined && flags["max-tool-hops"] !== null && flags["max-tool-hops"] !== false) {
+    const parsedHops = Number(flags["max-tool-hops"]);
+    if (!Number.isInteger(parsedHops) || parsedHops < 1 || parsedHops > 10) {
+      throw new PreconditionError(
+        "INVALID_MAX_TOOL_HOPS",
+        `Invalid --max-tool-hops "${flags["max-tool-hops"]}". Expected integer between 1 and 10.`
+      );
+    }
+    maxToolHops = parsedHops;
+  }
+  const toolConfig = typeof flags["tool-config"] === "string" && flags["tool-config"].trim()
+    ? flags["tool-config"].trim()
+    : null;
+
+  if (tools.toLowerCase() !== "none" && workspace) {
+    const resolvedWs = path.resolve(workspace);
+    const homeDir = path.resolve(os.homedir());
+    if (resolvedWs === path.parse(resolvedWs).root || resolvedWs === homeDir) {
+      throw new PreconditionError(
+        "FORBIDDEN_WORKSPACE_ROOT",
+        `Refusing unsafe --workspace root "${resolvedWs}". Choose a specific project directory.`
+      );
+    }
+  }
+
   return {
     driver: normalizedDriver.driver,
     cdpUrl: normalizedDriver.cdpUrl,
@@ -405,6 +462,12 @@ function validateDriverSafetyAndSessionFlags(flags) {
     topic,
     route,
     downloadArtifacts,
+    tools,
+    workspace,
+    skillDirs,
+    allowSkills,
+    maxToolHops,
+    toolConfig,
   };
 }
 
@@ -435,6 +498,12 @@ function buildValidatedSpec(stateDir, flags) {
       topic: extra.topic,
       route: extra.route,
       downloadArtifacts: extra.downloadArtifacts,
+      tools: extra.tools,
+      workspace: extra.workspace,
+      skillDirs: extra.skillDirs,
+      allowSkills: extra.allowSkills,
+      maxToolHops: extra.maxToolHops,
+      toolConfig: extra.toolConfig,
       files: Array.isArray(flags.file) ? flags.file : [],
       timeoutSec: flags["timeout-sec"],
       source: typeof flags.source === "string" ? flags.source : "cli",
@@ -460,7 +529,18 @@ function buildValidatedSpec(stateDir, flags) {
     topic: spec.topic ?? extra.topic ?? null,
     route: spec.route || extra.route || "new",
     downloadArtifacts: spec.downloadArtifacts !== undefined ? Boolean(spec.downloadArtifacts) : extra.downloadArtifacts,
+    tools: spec.tools ?? extra.tools ?? "none",
+    workspace: spec.workspace ?? extra.workspace ?? null,
+    skillDirs: Array.isArray(spec.skillDirs) ? spec.skillDirs : extra.skillDirs,
+    allowSkills: Array.isArray(spec.allowSkills) ? spec.allowSkills : extra.allowSkills,
+    maxToolHops: Number.isInteger(spec.maxToolHops) ? spec.maxToolHops : extra.maxToolHops,
+    toolConfig: spec.toolConfig ?? extra.toolConfig ?? null,
   };
+}
+
+function buildApprovalCommand(jobId, pendingApproval) {
+  if (!jobId || !pendingApproval || !pendingApproval.call_id) return null;
+  return `web-ai-subagent approve ${jobId} ${pendingApproval.call_id} --yes|--no|--abort`;
 }
 
 function formatStatusResponse(state) {
@@ -470,6 +550,9 @@ function formatStatusResponse(state) {
       : typeof state.telemetry_summary?.saved_usd_est === "number"
         ? state.telemetry_summary.saved_usd_est
         : null;
+  const toolHops = Array.isArray(state.tool_hops) ? state.tool_hops : [];
+  const pendingApproval = state.pending_approval || null;
+  const approvalCommand = buildApprovalCommand(state.job_id, pendingApproval);
   return {
     ok: true,
     job_id: state.job_id,
@@ -484,6 +567,14 @@ function formatStatusResponse(state) {
     cdp_url: state.cdp_url || null,
     safety: state.safety || state.safety_mode || null,
     headless: Boolean(state.headless),
+    tools: state.tools || "none",
+    workspace: state.workspace || null,
+    max_tool_hops: Number.isInteger(state.max_tool_hops) ? state.max_tool_hops : 4,
+    tool_hops: toolHops,
+    hop_count: Number(state.hop_count ?? toolHops.length) || 0,
+    redactions_count: Number(state.redactions_count || 0),
+    pending_approval: pendingApproval,
+    approval_command: approvalCommand,
     session_ref: state.session_ref || null,
     continue_last: Boolean(state.continue_last),
     topic: state.topic || state.session?.topic || null,
@@ -552,6 +643,12 @@ function createInitialJob(
     topic = null,
     route = "new",
     downloadArtifacts = true,
+    tools = "none",
+    workspace = null,
+    skillDirs = [],
+    allowSkills = [],
+    maxToolHops = 4,
+    toolConfig = null,
     filePaths,
     localBridge,
     onApproval,
@@ -587,6 +684,16 @@ function createInitialJob(
     topic: topic || null,
     route: route || "new",
     download_artifacts: downloadArtifacts !== false,
+    tools: tools || "none",
+    workspace: workspace || null,
+    skill_dirs: Array.isArray(skillDirs) ? skillDirs : [],
+    allow_skills: Array.isArray(allowSkills) ? allowSkills : [],
+    max_tool_hops: Number.isInteger(maxToolHops) ? maxToolHops : 4,
+    tool_config: toolConfig || null,
+    tool_hops: [],
+    hop_count: 0,
+    redactions_count: 0,
+    pending_approval: null,
     session: null,
     downloaded_files: [],
     files,
@@ -632,6 +739,10 @@ function createInitialJob(
     topic: topic || null,
     route: route || "new",
     download_artifacts: downloadArtifacts !== false,
+    tools: tools || "none",
+    workspace: workspace || null,
+    allow_skills: Array.isArray(allowSkills) ? allowSkills : [],
+    max_tool_hops: Number.isInteger(maxToolHops) ? maxToolHops : 4,
     files,
     local_bridge: localBridge || "off",
     on_approval: onApproval || "abort",
@@ -781,6 +892,10 @@ async function cmdSubmit(stateDir, flags) {
     topic: spec.topic,
     route: spec.route,
     download_artifacts: spec.downloadArtifacts,
+    tools: spec.tools,
+    workspace: spec.workspace,
+    allow_skills: spec.allowSkills,
+    max_tool_hops: spec.maxToolHops,
     files: spec.filePaths,
     local_bridge: spec.localBridge,
     on_approval: spec.onApproval,
@@ -832,6 +947,32 @@ function emitStreamEvent(ev, rawTextMode, tracker) {
     case "ARTIFACT_DOWNLOADED":
       process.stderr.write(
         `[download] ${ev.filename || "artifact"} (${formatBytes(ev.size_bytes)}) -> ${ev.path || ""}\n`
+      );
+      break;
+    case "TOOL_CALL":
+      process.stderr.write(
+        `[tool-call] hop=${ev.hop ?? ""} id=${ev.call_id || ""} tool=${ev.tool || ""}\n`
+      );
+      break;
+    case "TOOL_RESULT":
+      process.stderr.write(
+        `[tool-result] id=${ev.call_id || ""} tool=${ev.tool || ""} status=${ev.status || ""}${ev.redactions_count ? ` redacted=${ev.redactions_count}` : ""}\n`
+      );
+      break;
+    case "TOOL_PROTOCOL_ERROR":
+      process.stderr.write(`[tool-protocol-error] ${ev.code || ""} ${ev.message || ""}\n`);
+      break;
+    case "TOOL_APPROVAL_REQUIRED":
+      process.stderr.write(
+        `[waiting_human] approval required for ${ev.tool || ""} (${ev.risk || "exec"}): web-ai-subagent approve ${ev.job_id || "<jobId>"} ${ev.call_id || "<callId>"} --yes|--no|--abort\n`
+      );
+      break;
+    case "TOOL_APPROVAL_RESOLVED":
+      process.stderr.write(`[approval-resolved] id=${ev.call_id || ""} decision=${ev.decision || ""}\n`);
+      break;
+    case "TOOL_LOOP_COMPLETED":
+      process.stderr.write(
+        `[tool-loop] hops=${ev.hop_count ?? 0}${ev.redactions_count ? ` redacted=${ev.redactions_count}` : ""}\n`
       );
       break;
     case "MODE_VERIFIED":
@@ -927,6 +1068,15 @@ async function cmdRun(stateDir, flags) {
       : Array.isArray(finalState.downloaded_files)
         ? finalState.downloaded_files
         : [];
+    const toolHops = Array.isArray(resDoc?.tool_hops)
+      ? resDoc.tool_hops
+      : Array.isArray(finalState.tool_hops)
+        ? finalState.tool_hops
+        : [];
+    const hopCount = Number(resDoc?.hop_count ?? finalState.hop_count ?? toolHops.length) || 0;
+    const redactionsCount = Number(resDoc?.redactions_count ?? finalState.redactions_count ?? 0) || 0;
+    const pendingApproval = resDoc?.pending_approval ?? finalState.pending_approval ?? null;
+    const approvalCommand = buildApprovalCommand(jobId, pendingApproval);
 
     const payload = resDoc
       ? {
@@ -936,6 +1086,12 @@ async function cmdRun(stateDir, flags) {
           driver: resDoc.driver ?? finalState.driver ?? "auto",
           driver_active: resDoc.driver_active ?? finalState.driver_active ?? finalState.driver_kind ?? null,
           safety: resDoc.safety ?? finalState.safety ?? finalState.safety_mode ?? null,
+          tools: resDoc.tools ?? finalState.tools ?? "none",
+          tool_hops: toolHops,
+          hop_count: hopCount,
+          redactions_count: redactionsCount,
+          pending_approval: pendingApproval,
+          approval_command: approvalCommand,
           session: sessionInfo,
           downloaded_files: downloadedFiles,
           files: Array.isArray(resDoc.files) ? resDoc.files : Array.isArray(finalState.files) ? finalState.files : [],
@@ -949,6 +1105,11 @@ async function cmdRun(stateDir, flags) {
         }
       : {
           ...formatStatusResponse(finalState),
+          tool_hops: toolHops,
+          hop_count: hopCount,
+          redactions_count: redactionsCount,
+          pending_approval: pendingApproval,
+          approval_command: approvalCommand,
           session: sessionInfo,
           downloaded_files: downloadedFiles,
           ok: finalState.status === "completed",
@@ -994,10 +1155,18 @@ async function cmdRun(stateDir, flags) {
           `[artifact] ${f.filename || "file"} (${formatBytes(f.size_bytes)}) -> ${f.path || ""}\n`
         );
       }
+      if (hopCount > 0 || redactionsCount > 0) {
+        process.stderr.write(`[tools] hops=${hopCount}${redactionsCount > 0 ? ` redacted=${redactionsCount}` : ""}\n`);
+      }
       if (telExtra && typeof telExtra.saved_usd_est === "number") {
         process.stderr.write(`[savings] ${formatUsdEst(telExtra.saved_usd_est)} (${telExtra.cost_saved_est?.pricing_label || ""})\n`);
       }
       process.exitCode = EXIT_CODES.OK;
+    } else if (finalState.status === "waiting_human" && approvalCommand) {
+      process.stderr.write(
+        `[waiting_human] Pending approval for ${pendingApproval?.tool || "tool"} (${pendingApproval?.risk || "exec"}).\nRun: ${approvalCommand}\n`
+      );
+      process.exitCode = exitCode;
     } else {
       process.stderr.write(`[error] ${finalState.error?.code || finalState.status}: ${finalState.error?.message || "Job did not complete"}\n`);
       process.exitCode = exitCode;
@@ -1211,12 +1380,24 @@ function cmdResult(stateDir, positionals) {
   const paths = getJobPaths(stateDir, jobId);
   const resDoc = readJsonSafe(paths.resultPath, null);
   const telExtra = attachTelemetrySavings(stateDir, jobId, state, resDoc);
+  const resToolHops = Array.isArray(resDoc?.tool_hops)
+    ? resDoc.tool_hops
+    : Array.isArray(state.tool_hops)
+      ? state.tool_hops
+      : [];
+  const resPendingApproval = resDoc?.pending_approval ?? state.pending_approval ?? null;
   const commonFields = {
     thinking: resDoc?.thinking ?? state.thinking ?? null,
     thinking_active: resDoc?.thinking_active ?? state.thinking_active ?? null,
     driver: resDoc?.driver ?? state.driver ?? "auto",
     driver_active: resDoc?.driver_active ?? state.driver_active ?? state.driver_kind ?? null,
     safety: resDoc?.safety ?? state.safety ?? state.safety_mode ?? null,
+    tools: resDoc?.tools ?? state.tools ?? "none",
+    tool_hops: resToolHops,
+    hop_count: Number(resDoc?.hop_count ?? state.hop_count ?? resToolHops.length) || 0,
+    redactions_count: Number(resDoc?.redactions_count ?? state.redactions_count ?? 0) || 0,
+    pending_approval: resPendingApproval,
+    approval_command: buildApprovalCommand(jobId, resPendingApproval),
     session: resDoc?.session ?? state.session ?? null,
     downloaded_files: Array.isArray(resDoc?.downloaded_files)
       ? resDoc.downloaded_files
@@ -1304,6 +1485,9 @@ function cmdList(stateDir, flags) {
     conversation_url: j.session?.conversation_url || null,
     topic: j.topic || j.session?.topic || null,
     downloaded_count: Array.isArray(j.downloaded_files) ? j.downloaded_files.length : 0,
+    hop_count: Number(j.hop_count ?? (Array.isArray(j.tool_hops) ? j.tool_hops.length : 0)) || 0,
+    redactions_count: Number(j.redactions_count || 0),
+    pending_approval: j.pending_approval ? { call_id: j.pending_approval.call_id, tool: j.pending_approval.tool, risk: j.pending_approval.risk } : null,
     files: Array.isArray(j.files) ? j.files : [],
     local_bridge: j.local_bridge || null,
     local_bridge_status: j.local_bridge_status || null,
@@ -1599,6 +1783,112 @@ async function cmdAdapters(positionals, flags) {
     "INVALID_ADAPTERS_ACTION",
     `Unknown adapters subcommand "${action}". Expected "list" or "validate [filePath]".`
   );
+}
+
+async function loadToolsModule() {
+  try {
+    return await import("../src/tools/index.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function loadApprovalsModule() {
+  try {
+    return await import("../src/tools/approvals.mjs");
+  } catch {
+    return null;
+  }
+}
+
+async function cmdApprove(stateDir, positionals, flags) {
+  const jobId = positionals[0];
+  const callId = positionals[1];
+  if (!jobId || !callId) {
+    throw new PreconditionError(
+      "MISSING_APPROVAL_ARGS",
+      "Usage: web-ai-subagent approve <jobId> <callId> (--yes | --no | --abort) [--json]"
+    );
+  }
+  const picks = [
+    flags.yes ? "approve" : null,
+    flags.no ? "deny" : null,
+    flags.abort ? "abort" : null,
+  ].filter(Boolean);
+  if (picks.length !== 1) {
+    throw new PreconditionError(
+      "INVALID_APPROVAL_DECISION",
+      "Specify exactly one decision flag: --yes, --no, or --abort."
+    );
+  }
+  const decision = picks[0];
+  const approvalsMod = await loadApprovalsModule();
+  if (!approvalsMod || typeof approvalsMod.resolveJobApproval !== "function") {
+    fail("APPROVALS_MODULE_UNAVAILABLE", "Approvals module (src/tools/approvals.mjs) is not available.");
+  }
+
+  ensureStateDirs(stateDir);
+  const res = await approvalsMod.resolveJobApproval(stateDir, jobId, callId, {
+    decision,
+    actor: "cli",
+  });
+  printJson({
+    ok: true,
+    job_id: jobId,
+    call_id: callId,
+    decision,
+    ...res,
+  });
+}
+
+async function cmdTools(positionals, flags) {
+  const action = String(positionals[0] || "list").trim().toLowerCase();
+  if (action !== "list" && action !== "ls") {
+    throw new PreconditionError(
+      "INVALID_TOOLS_ACTION",
+      `Unknown tools subcommand "${action}". Expected "list".`
+    );
+  }
+  const toolsMod = await loadToolsModule();
+  if (!toolsMod || typeof toolsMod.createToolRegistry !== "function") {
+    fail("TOOLS_MODULE_UNAVAILABLE", "Tools registry module (src/tools/index.mjs) is not available.");
+  }
+
+  const rawTools = flags.tools === true ? "" : flags.tools;
+  const toolsMode =
+    rawTools !== undefined && rawTools !== null && String(rawTools).trim() !== ""
+      ? String(rawTools).trim()
+      : "readonly";
+  const workspace = typeof flags.workspace === "string" && flags.workspace.trim() ? flags.workspace.trim() : null;
+  const skillDirs = Array.isArray(flags.skill)
+    ? flags.skill.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+  const allowSkills = Array.isArray(flags["allow-skill"])
+    ? flags["allow-skill"]
+        .flatMap((entry) => String(entry || "").split(","))
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const toolConfigPath = typeof flags["tool-config"] === "string" && flags["tool-config"].trim()
+    ? flags["tool-config"].trim()
+    : null;
+
+  const registry = toolsMod.createToolRegistry({
+    toolsMode,
+    workspace,
+    skillDirs,
+    allowSkills,
+    toolConfigPath,
+  });
+  const specs = typeof registry.listToolSpecs === "function" ? registry.listToolSpecs() : registry.tools || [];
+  printJson({
+    ok: true,
+    enabled: Boolean(registry.enabled),
+    tools_mode: toolsMode,
+    workspace: registry.wsRoot || workspace || null,
+    count: specs.length,
+    tools: specs,
+  });
 }
 
 async function cmdSafety(stateDir, positionals, flags) {
@@ -2124,6 +2414,12 @@ async function main() {
       break;
     case "adapters":
       await cmdAdapters(positionals, flags);
+      break;
+    case "approve":
+      await cmdApprove(stateDir, positionals, flags);
+      break;
+    case "tools":
+      await cmdTools(positionals, flags);
       break;
     case "safety":
       await cmdSafety(stateDir, positionals, flags);

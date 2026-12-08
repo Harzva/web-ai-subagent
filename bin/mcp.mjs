@@ -62,7 +62,14 @@ async function runStandaloneStdioMcpServer() {
     sessionsMod = null;
   }
 
-  let pkgVersion = "2.2.0";
+  let approvalsMod = null;
+  try {
+    approvalsMod = await import("../src/tools/approvals.mjs");
+  } catch {
+    approvalsMod = null;
+  }
+
+  let pkgVersion = "2.3.0";
   try {
     pkgVersion = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")).version || pkgVersion;
   } catch {
@@ -141,11 +148,21 @@ async function runStandaloneStdioMcpServer() {
       : Array.isArray(st.downloaded_files)
         ? st.downloaded_files
         : [];
+    const toolHops = Array.isArray(result?.tool_hops)
+      ? result.tool_hops
+      : Array.isArray(st.tool_hops)
+        ? st.tool_hops
+        : [];
+    const pendingApproval = result?.pending_approval ?? st.pending_approval ?? null;
     return {
       job_id: jobId,
       state: enrichedState,
       session,
       downloaded_files: downloadedFiles,
+      tool_hops: toolHops,
+      hop_count: Number(result?.hop_count ?? st.hop_count ?? toolHops.length) || 0,
+      redactions_count: Number(result?.redactions_count ?? st.redactions_count ?? 0) || 0,
+      pending_approval: pendingApproval,
       markdown_preview: markdown.slice(0, 14000),
       markdown_path: paths.markdownPath,
       citations: citations.slice(0, 20),
@@ -187,6 +204,14 @@ async function runStandaloneStdioMcpServer() {
     if (spec.topic) args.push("--topic", spec.topic);
     if (spec.route && spec.route !== "new") args.push("--route", spec.route);
     if (spec.downloadArtifacts === false) args.push("--no-download-artifacts");
+    if (spec.tools && spec.tools !== "none") args.push("--tools", spec.tools);
+    if (spec.workspace) args.push("--workspace", spec.workspace);
+    if (Array.isArray(spec.allowSkills) && spec.allowSkills.length > 0) {
+      args.push("--allow-skill", spec.allowSkills.join(","));
+    }
+    if (Number.isInteger(spec.maxToolHops) && spec.tools && spec.tools !== "none") {
+      args.push("--max-tool-hops", String(spec.maxToolHops));
+    }
     for (const fp of spec.filePaths || []) args.push("--file", fp);
     if (spec.timeoutSec) args.push("--timeout-sec", String(Math.round(spec.timeoutSec)));
     if (meta) args.push("--meta-json", JSON.stringify(meta));
@@ -239,6 +264,13 @@ async function runStandaloneStdioMcpServer() {
           topic: { type: "string", description: "Topic key for grouping/resuming same-topic conversations." },
           route: { type: "string", enum: ["new", "auto"], default: "new", description: "Session routing policy (new or deterministic auto)." },
           download_artifacts: { type: "boolean", default: true, description: "Auto-download generated files/images to local job downloads/ directory." },
+          tools: { type: "string", description: "Opt-in local tool bridge mode: none (default), readonly, all, or CSV of tool names." },
+          workspace: { type: "string", description: "Explicit local project workspace directory (required when workspace tools are enabled)." },
+          allow_skill: {
+            oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+            description: "Explicitly opted-in skill name(s) (CSV or string array; zero skills exposed by default).",
+          },
+          max_tool_hops: { type: "integer", minimum: 1, maximum: 10, default: 4 },
           driver: { type: "string", enum: ["auto", "ego", "cdp"] },
           cdp_url: { type: "string" },
           safety: { type: "string", enum: ["safe", "turbo"] },
@@ -277,6 +309,22 @@ async function runStandaloneStdioMcpServer() {
           ref: { type: "string", description: "Optional session_id, conversation_id, conversation_url, or job_id to inspect." },
           limit: { type: "integer", default: 25 },
         },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "web_ai_approve_tool_call",
+      title: "Approve, Deny, or Abort Paused Tool Call",
+      description:
+        "Resolve a WAITING_HUMAN tool approval gate (approve, deny, or abort) with atomic CAS and TOCTOU verification.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          job_id: { type: "string" },
+          call_id: { type: "string" },
+          decision: { type: "string", enum: ["approve", "deny", "abort"] },
+        },
+        required: ["job_id", "call_id", "decision"],
         additionalProperties: false,
       },
     },
@@ -328,6 +376,43 @@ async function runStandaloneStdioMcpServer() {
       );
     }
 
+    if (name === "web_ai_approve_tool_call") {
+      if (!approvalsMod || typeof approvalsMod.resolveJobApproval !== "function") {
+        return makeToolResult(
+          "Approvals module unavailable.",
+          { ok: false, error: "APPROVALS_MODULE_UNAVAILABLE" },
+          true
+        );
+      }
+      const jobId = String(args.job_id || "").trim();
+      const callId = String(args.call_id || "").trim();
+      const decision = String(args.decision || "").trim().toLowerCase();
+      if (!JOB_ID_RE.test(jobId) || !callId || !["approve", "deny", "abort"].includes(decision)) {
+        return makeToolResult(
+          "Invalid approval arguments: require valid job_id, call_id, and decision (approve|deny|abort).",
+          { ok: false, error: "INVALID_APPROVAL_ARGS" },
+          true
+        );
+      }
+      try {
+        const res = await approvalsMod.resolveJobApproval(stateDir, jobId, callId, {
+          decision,
+          actor: "mcp",
+        });
+        const snap = buildJobSnapshot(stateDir, jobId);
+        return makeToolResult(
+          `Resolved approval ${callId} on ${jobId} with decision=${decision}.`,
+          { ok: true, job_id: jobId, call_id: callId, decision, result: res, job: snap }
+        );
+      } catch (err) {
+        return makeToolResult(
+          `Approval resolution failed (${err?.code || "ERROR"}): ${err?.message || String(err)}`,
+          { ok: false, error: { code: err?.code || "ERROR", message: err?.message || String(err) } },
+          true
+        );
+      }
+    }
+
     if (name === "web_ai_dispatch") {
       try {
         const prompt = String(args.prompt || "").trim();
@@ -343,6 +428,14 @@ async function runStandaloneStdioMcpServer() {
         const files = Array.isArray(args.files) ? args.files : [];
         const batchId = `mcp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
         const downloadArtifacts = args.download_artifacts !== false;
+        const tools = typeof args.tools === "string" && args.tools.trim() ? args.tools.trim() : "none";
+        const workspace = typeof args.workspace === "string" && args.workspace.trim() ? args.workspace.trim() : null;
+        const allowSkills = Array.isArray(args.allow_skill)
+          ? args.allow_skill.map((s) => String(s || "").trim()).filter(Boolean)
+          : typeof args.allow_skill === "string" && args.allow_skill.trim()
+            ? args.allow_skill.split(",").map((s) => s.trim()).filter(Boolean)
+            : [];
+        const maxToolHops = Number.isInteger(args.max_tool_hops) ? args.max_tool_hops : 4;
         const results = [];
 
         for (const p of targets) {
@@ -364,6 +457,10 @@ async function runStandaloneStdioMcpServer() {
               topic: args.topic,
               route: args.route || "new",
               downloadArtifacts,
+              tools,
+              workspace,
+              allowSkills,
+              maxToolHops,
               driver: args.driver,
               cdpUrl: args.cdp_url,
               safety: args.safety,
@@ -388,6 +485,10 @@ async function runStandaloneStdioMcpServer() {
                 topic: spec.topic ?? args.topic ?? null,
                 route: spec.route || args.route || "new",
                 downloadArtifacts: spec.downloadArtifacts !== undefined ? spec.downloadArtifacts : downloadArtifacts,
+                tools: spec.tools ?? tools,
+                workspace: spec.workspace ?? workspace,
+                allowSkills: Array.isArray(spec.allowSkills) ? spec.allowSkills : allowSkills,
+                maxToolHops: Number.isInteger(spec.maxToolHops) ? spec.maxToolHops : maxToolHops,
               },
               prompt,
               { batch_id: batchId, via: "mcp_stdio" }
