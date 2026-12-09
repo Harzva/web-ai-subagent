@@ -1,9 +1,10 @@
-name: Release to npm
+name: Release to npm (OIDC Trusted Publishing)
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,11 +17,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24 (npm 11+ for OIDC Trusted Publishing)
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm --version
+          node -e 'const [maj,min,pat]=require("node:child_process").execFileSync("npm",["--version"],{encoding:"utf8"}).trim().split(".").map(Number); if (maj < 11 || (maj === 11 && min < 5) || (maj === 11 && min === 5 && pat < 1)) process.exit(1);' || npm install -g npm@latest
+          npm --version
 
       - name: Validate built-in ChatAgent adapters
         run: node bin/cli.mjs adapters validate --json
@@ -31,7 +37,5 @@ jobs:
       - name: Verify clean npm pack (0 deps, 0 leaks)
         run: npm run verify:pack
 
-      - name: Publish to npm
+      - name: Publish to npm via OIDC Trusted Publishing
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
