@@ -352,6 +352,123 @@ test("API $ Saved telemetry computes exact USD math for Hydrogen/Neon/Carbon/Cha
   }
 });
 
+test("summarizeTelemetryLedger outputs backward-compatible last_7d and 24-bucket hourly_24h telemetry", () => {
+  const stateDir = makeTempStateDir();
+  try {
+    const ledgerPath = path.join(stateDir, "telemetry-ledger.jsonl");
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const twoHoursAgoIso = new Date(nowMs - 2 * 3_600_000).toISOString();
+    const threeDaysAgoIso = new Date(nowMs - 3 * 24 * 3_600_000).toISOString();
+    const tenDaysAgoIso = new Date(nowMs - 10 * 24 * 3_600_000).toISOString();
+
+    fs.writeFileSync(
+      ledgerPath,
+      [
+        JSON.stringify({
+          ts: nowIso,
+          run_id: "h24_gem_now",
+          provider: "gemini",
+          model: "4 Neon",
+          status: "completed",
+          input_text_est: 100_000,
+          output_est: 50_000,
+          thinking_est: 0,
+          total_visible_est: 150_000,
+        }),
+        JSON.stringify({
+          ts: twoHoursAgoIso,
+          run_id: "h24_gpt_2h",
+          provider: "chatgpt",
+          model: "ChatGPT",
+          status: "completed",
+          input_text_est: 50_000,
+          output_est: 25_000,
+          thinking_est: 0,
+          total_visible_est: 75_000,
+        }),
+        JSON.stringify({
+          ts: twoHoursAgoIso,
+          run_id: "h24_ds_2h",
+          provider: "deepseek",
+          model: "deepseek-r1",
+          status: "completed",
+          input_text_est: 40_000,
+          output_est: 10_000,
+          thinking_est: 0,
+          total_visible_est: 50_000,
+        }),
+        JSON.stringify({
+          ts: threeDaysAgoIso,
+          run_id: "w7d_gem_3d",
+          provider: "gemini",
+          model: "4 Hydrogen",
+          status: "completed",
+          input_text_est: 20_000,
+          output_est: 10_000,
+          thinking_est: 0,
+          total_visible_est: 30_000,
+        }),
+        JSON.stringify({
+          ts: tenDaysAgoIso,
+          run_id: "old_gpt_10d",
+          provider: "chatgpt",
+          model: "ChatGPT",
+          status: "completed",
+          input_text_est: 10_000,
+          output_est: 10_000,
+          thinking_est: 0,
+          total_visible_est: 20_000,
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const summary = summarizeTelemetryLedger(stateDir);
+
+    // last_7d shares exact structure with today / all_time and excludes 10d-old row
+    assert.deepEqual(Object.keys(summary.last_7d).sort(), Object.keys(summary.all_time).sort());
+    assert.equal(summary.last_7d.runs, 4);
+    assert.equal(summary.all_time.runs, 5);
+    assert.ok(summary.last_7d.cost_breakdown && typeof summary.last_7d.cost_breakdown.text_output_usd === "number");
+    assert.ok(summary.last_7d.tokens_est && summary.last_7d.tokens_est.total_visible_est === 305_000);
+    assert.ok(summary.last_7d.io_exact && typeof summary.last_7d.io_exact.prompt_chars === "number");
+    assert.equal(summary.last_7d.by_provider.gemini.runs, 2);
+    assert.equal(summary.last_7d.by_provider.chatgpt.runs, 1);
+    assert.equal(summary.last_7d.by_provider.deepseek.runs, 1);
+
+    // hourly_24h has exactly 24 HH:00 buckets with provider breakdown and excludes >24h rows
+    assert.ok(Array.isArray(summary.hourly_24h));
+    assert.equal(summary.hourly_24h.length, 24);
+    for (const bucket of summary.hourly_24h) {
+      assert.match(bucket.hour_label, /^\d{2}:00$/);
+      assert.equal(typeof bucket.total_runs, "number");
+      assert.equal(typeof bucket.total_tokens_est, "number");
+      assert.equal(typeof bucket.saved_usd_est, "number");
+      assert.ok(bucket.by_provider.gemini && bucket.by_provider.chatgpt && bucket.by_provider.deepseek);
+    }
+
+    const totalHourlyRuns = summary.hourly_24h.reduce((acc, b) => acc + b.total_runs, 0);
+    const totalHourlyTokens = summary.hourly_24h.reduce((acc, b) => acc + b.total_tokens_est, 0);
+    assert.equal(totalHourlyRuns, 3);
+    assert.equal(totalHourlyTokens, 275_000);
+
+    const curBucket = summary.hourly_24h[23];
+    assert.equal(curBucket.total_runs, 1);
+    assert.equal(curBucket.by_provider.gemini.runs, 1);
+    assert.equal(curBucket.by_provider.gemini.tokens_est, 150_000);
+    assert.ok(curBucket.saved_usd_est > 0);
+
+    const twoHoursBucket = summary.hourly_24h[21];
+    assert.equal(twoHoursBucket.total_runs, 2);
+    assert.equal(twoHoursBucket.by_provider.chatgpt.runs, 1);
+    assert.equal(twoHoursBucket.by_provider.deepseek.runs, 1);
+    assert.equal(twoHoursBucket.total_tokens_est, 125_000);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test(":3858 POST /api/safety enforces CSRF, requires accept_risk, unlocks turbo with TTL, and reverts to safe", async () => {
   const stateDir = makeTempStateDir();
   const server = createWebServer({ stateDir, host: "127.0.0.1", port: 0 });

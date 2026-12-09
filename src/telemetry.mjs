@@ -2233,6 +2233,80 @@ function enrichOrRepriceLedgerRow(row, stateDir, sessions, intrinsicMemo) {
   };
 }
 
+function buildHourly24hBuckets(rows, nowDate = new Date()) {
+  const currentHourStart = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+    nowDate.getHours(),
+    0,
+    0,
+    0
+  );
+  const HOUR_MS = 3_600_000;
+  const windowStartMs = currentHourStart.getTime() - 23 * HOUR_MS;
+  const windowEndMs = currentHourStart.getTime() + HOUR_MS;
+
+  const buckets = [];
+  for (let i = 0; i < 24; i += 1) {
+    const startMs = windowStartMs + i * HOUR_MS;
+    const d = new Date(startMs);
+    const hourLabel = `${String(d.getHours()).padStart(2, "0")}:00`;
+    buckets.push({
+      hour_label: hourLabel,
+      hour_iso: d.toISOString(),
+      total_runs: 0,
+      total_tokens_est: 0,
+      saved_usd_est: 0,
+      by_provider: {
+        gemini: { runs: 0, tokens_est: 0, saved_usd_est: 0 },
+        chatgpt: { runs: 0, tokens_est: 0, saved_usd_est: 0 },
+        deepseek: { runs: 0, tokens_est: 0, saved_usd_est: 0 },
+      },
+    });
+  }
+
+  for (const r of rows) {
+    if (!r || typeof r !== "object") continue;
+    const ms = parseTsMs(r.ts);
+    if (!ms || ms < windowStartMs || ms >= windowEndMs) continue;
+    const idx = Math.floor((ms - windowStartMs) / HOUR_MS);
+    if (idx < 0 || idx >= 24) continue;
+
+    const bucket = buckets[idx];
+    const inEst = Number(r.input_text_est) || 0;
+    const outEst = Number(r.output_est) || 0;
+    const thEst = typeof r.thinking_est === "number" && Number.isFinite(r.thinking_est) ? r.thinking_est : 0;
+    const sumTok = inEst + outEst + thEst;
+    const rowTokens = sumTok > 0 ? sumTok : (Number(r.total_visible_est) || 0);
+    const rowSaved = Number(r.saved_usd_est) || 0;
+
+    bucket.total_runs += 1;
+    bucket.total_tokens_est += rowTokens;
+    bucket.saved_usd_est += rowSaved;
+
+    const rawProv = String(r.provider || "").trim().toLowerCase();
+    const prov = rawProv.startsWith("gemini") ? "gemini" : rawProv;
+    if (prov === "gemini" || prov === "chatgpt" || prov === "deepseek") {
+      const bp = bucket.by_provider[prov];
+      bp.runs += 1;
+      bp.tokens_est += rowTokens;
+      bp.saved_usd_est += rowSaved;
+    }
+  }
+
+  for (const b of buckets) {
+    b.total_tokens_est = Math.round(b.total_tokens_est);
+    b.saved_usd_est = roundUsd(b.saved_usd_est, 4);
+    for (const p of ["gemini", "chatgpt", "deepseek"]) {
+      b.by_provider[p].tokens_est = Math.round(b.by_provider[p].tokens_est);
+      b.by_provider[p].saved_usd_est = roundUsd(b.by_provider[p].saved_usd_est, 4);
+    }
+  }
+
+  return buckets;
+}
+
 export function summarizeTelemetryLedger(stateDir, { scope = "all_time", includeRunIndex = false } = {}) {
   const ledgerPath = getTelemetryLedgerPath(stateDir);
   const pricingMetaFull = getPricingMeta(stateDir);
@@ -2312,15 +2386,24 @@ export function summarizeTelemetryLedger(stateDir, { scope = "all_time", include
   }
 
   const allRows = Array.from(byRunId.values());
-  const todayLocal = new Date().toLocaleDateString("en-CA");
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const todayLocal = nowDate.toLocaleDateString("en-CA");
   const todayRows = allRows.filter((r) => {
     const ms = parseTsMs(r.ts);
     if (!ms) return false;
     return new Date(ms).toLocaleDateString("en-CA") === todayLocal;
   });
+  const last7dRows = allRows.filter((r) => {
+    const ms = parseTsMs(r.ts);
+    return Boolean(ms && ms >= sevenDaysAgoMs);
+  });
 
   const todaySummary = buildBucketSummary(todayRows, pricingMetaCompact);
+  const last7dSummary = buildBucketSummary(last7dRows, pricingMetaCompact);
   const allTimeSummary = buildBucketSummary(allRows, pricingMetaCompact);
+  const hourly24h = buildHourly24hBuckets(allRows, nowDate);
 
   const result = {
     schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -2329,7 +2412,9 @@ export function summarizeTelemetryLedger(stateDir, { scope = "all_time", include
     pricing_meta: pricingMetaFull,
     scope,
     today: todaySummary,
+    last_7d: last7dSummary,
     all_time: allTimeSummary,
+    hourly_24h: hourly24h,
     by_provider: allTimeSummary.by_provider,
   };
 

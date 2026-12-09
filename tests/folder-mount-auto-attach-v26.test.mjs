@@ -441,10 +441,12 @@ test("v2.6 Reactive Auto-Attach Self-Healing Loop: detects unreadable-local-path
 
 test("v2.6 Cockpit, MCP Schema, CLI --version & UI surfaces expose v2.6.0 dirs, auto_attach_paths, Claude & badge", async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.6.0");
+  assert.match(pkg.version, /^\d+\.\d+\.\d+/);
+  const [maj, min] = pkg.version.split(".").map(Number);
+  assert.ok(maj > 2 || (maj === 2 && min >= 6), `Expected version >= 2.6.0, got ${pkg.version}`);
 
   const cliVer = execFileSync(process.execPath, [CLI_PATH, "--version"], { encoding: "utf8" }).trim();
-  assert.match(cliVer, /2\.6\.0/);
+  assert.ok(cliVer.includes(pkg.version), `Expected CLI --version (${cliVer}) to include ${pkg.version}`);
 
   const webUiHtml = fs.readFileSync(path.join(PKG_ROOT, "src", "web-ui.html"), "utf8");
   const embedCardHtml = fs.readFileSync(path.join(PKG_ROOT, "src", "embed-card.html"), "utf8");
@@ -492,7 +494,7 @@ test("v2.6 Cockpit, MCP Schema, CLI --version & UI surfaces expose v2.6.0 dirs, 
     });
 
     const lines = stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    assert.equal(lines[0].result.serverInfo.version, "2.6.0");
+    assert.equal(lines[0].result.serverInfo.version, pkg.version);
     const dispatch = lines[1].result.tools.find((t) => t.name === "web_ai_dispatch");
     assert.ok(dispatch?.inputSchema?.properties?.dirs);
     assert.ok(dispatch?.inputSchema?.properties?.auto_attach_paths);

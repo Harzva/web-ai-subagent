@@ -3,7 +3,7 @@ name: web-ai-subagent
 description: Zero-dependency local CLI, SSE Web Workbench (:3858), and MCP stdio server turning logged-in Claude, Gemini, ChatGPT, and DeepSeek web subscriptions into zero-API-cost local AI subagents (Ego Lite default + Node 22 Chrome/Edge CDP) with unified file & filtered folder mounting, proactive & reactive read-failure auto-attach self-healing, opt-in bidirectional whitelisted local tool/skill calling (secret firewall + WAITING_HUMAN approval gate), multi-turn session resume/auto-routing, sandboxed artifact auto-downloads, Safe/Turbo guardrails, DevSpace telemetry with API USD savings, and ChatAgent Adapter Protocol v1.
 license: MIT
 metadata:
-  version: "2.6.0"
+  version: "2.6.1"
   repository: "https://github.com/Harzva/web-ai-subagent"
   aliases:
     - web-ai-research

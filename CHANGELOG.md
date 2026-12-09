@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-subagent` are documented in this file.
 
+## [2.6.1] - 2026-12-09
+
+### Added & Improved
+- **Telemetry & Workbench Refresh**: Added backward-compatible `last_7d` and 24-bucket `hourly_24h` telemetry summaries (`src/telemetry.mjs`, `tests/safety.test.mjs`) and refreshed `:3858` Workbench (`src/web-ui.html`) & embed card (`src/embed-card.html`).
+- **Packaging & OIDC Trusted Publishing**: Normalized `package.json` `bin` entries (`bin/cli.mjs`, `bin/mcp.mjs`) and enabled zero-token GitHub Actions OIDC Trusted Publishing (`--provenance`).
+
 ## [2.6.0] - 2026-12-09
 
 ### Added
