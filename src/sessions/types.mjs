@@ -11,12 +11,14 @@ export const CONVERSATION_URL_PATTERNS = Object.freeze({
   gemini: /\/app\/([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/i,
   chatgpt: /\/c\/([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/i,
   deepseek: /\/a\/chat\/s\/([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/i,
+  claude: /\/chat\/([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/i,
 });
 
 const PROVIDER_HOST_PATTERNS = Object.freeze({
   gemini: /(^|\.)gemini\.google\.com$/i,
   chatgpt: /(^|\.)chatgpt\.com$/i,
   deepseek: /(^|\.)chat\.deepseek\.com$/i,
+  claude: /(^|\.)claude\.ai$/i,
 });
 
 const LATIN_STOPWORDS = new Set([

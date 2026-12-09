@@ -173,7 +173,8 @@ function deriveCapabilities(adapter) {
         adapter?.conversationUrlPattern ||
         adapter?.provider === "gemini" ||
         adapter?.provider === "chatgpt" ||
-        adapter?.provider === "deepseek"
+        adapter?.provider === "deepseek" ||
+        adapter?.provider === "claude"
     ),
     artifactDownload: Boolean(selectors.artifactDownloadLink?.length),
     localBridge: Boolean(

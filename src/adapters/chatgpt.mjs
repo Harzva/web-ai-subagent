@@ -96,6 +96,22 @@ export const CHATGPT_ADAPTER = {
         css: '[role="alert"], form [data-testid*="error"]',
       },
     ],
+    devspaceAtOption: [
+      {
+        id: "chatgpt.devspace.at_option",
+        tier: 1,
+        css: '[role="option"], [role="menuitem"], [role="listbox"] button, [data-radix-popper-content-wrapper] [role="option"], [data-radix-popper-content-wrapper] button',
+        textRegex: "\\bdevspace\\b",
+      },
+    ],
+    devspaceComposerChip: [
+      {
+        id: "chatgpt.devspace.composer_chip",
+        tier: 1,
+        css: 'form [data-testid*="app"], form [data-testid*="connector"], form [data-testid*="tool"], form button, form span',
+        textRegex: "^\\s*devspace\\s*$",
+      },
+    ],
     searchToggle: [
       { id: "chatgpt.search.direct_btn", tier: 1, css: 'form button[data-testid="composer-button-search"]' },
       { id: "chatgpt.search.menu_item", tier: 1, css: '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="dialog"] button, [data-radix-popper-content-wrapper] button, button', textRegex: "网页搜索|web\\s*search|search\\s+the\\s+web" },

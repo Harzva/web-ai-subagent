@@ -28,7 +28,7 @@ export const ACTIVE_STATUSES = new Set([
   "waiting_human",
 ]);
 
-export const VALID_PROVIDERS = new Set(["gemini", "chatgpt", "deepseek"]);
+export const VALID_PROVIDERS = new Set(["gemini", "chatgpt", "deepseek", "claude"]);
 
 export function getRealHome() {
   return resolvePortableHome();

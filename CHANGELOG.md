@@ -2,6 +2,36 @@
 
 All notable changes to `web-ai-subagent` are documented in this file.
 
+## [2.6.0] - 2026-12-09
+
+### Added
+- **Unified File & Folder Mounting (`src/folder-mount.mjs`, `--dir` / `--folder` / `--file <dir>`)**:
+  - Zero-dependency PKZIP archive builder (`createZipBuffer` via built-in `node:zlib` + CRC-32) and deterministic `TREE.md` summary generator (`buildFolderTreeMarkdown`).
+  - Reuses `src/safety/sandbox.mjs`, `src/tools/sandbox.mjs`, and `src/tools/redactor.mjs`: strictly forbids `/` and `$HOME`, blocks symlink escape via `realpathSync`, filters `.env*`, `.ssh/`, `.aws/`, `*.pem`, `*.key`, `.git/`, `node_modules/`, FIFOs/sockets, and oversized binaries, enforces max file count & max total bytes, and scrubs accidental inline secrets in staged text copies.
+  - Platform-aware adaptation across Gemini/Gemini Plus (prefers native `--local-bridge` when paired in Task mode, falls back to `TREE.md` + filtered files/ZIP), ChatGPT (`TREE.md` + filtered `.zip` via silent `setInputFiles` / `Page.fileChooserOpened`), Claude (`TREE.md` + key files or filtered `.zip`), and DeepSeek.
+- **Claude Web Adapter (`src/adapters/claude.mjs`)**:
+  - Full `WebAISubagentAdapter v1` compliant adapter for `claude.ai` (model selection, Extended Thinking toggle, `/chat/<id>` session resume, silent file & filtered folder upload), registered alongside Gemini, ChatGPT, and DeepSeek (`4/4` built-ins).
+- **Read-Failure Auto-Attach Self-Healing Loop (`src/auto-attach.mjs`, `--auto-attach-paths auto|off`, `--max-auto-attach-retries`)**:
+  - **Proactive (pre-send)**: When `--allow-dir` or `--workspace` is explicitly authorized and `--auto-attach-paths` is `auto`, scans `--prompt` for referenced local files/folders strictly inside the explicit whitelist (never outside whitelist, never credentials/symlinks) and auto-stages them.
+  - **Reactive (post-send self-heal)**: Detects clear bilingual signals that a web AI (Claude / ChatGPT / Gemini / DeepSeek) cannot access/read a mentioned local file/folder or asks to upload it, silently attaches the whitelisted file or filtered folder bundle in the same `--session`, and automatically follows up (bounded by `--max-auto-attach-retries`, default `1`), strictly honoring `rate-ledger.json`, single-flight lock, and Safe/Turbo guardrails (never bypassing login/CAPTCHA).
+- **Cockpit, MCP & UI Synchronization**:
+  - Exposed `dirs`, `auto_attach_paths`, `max_auto_attach_retries`, and `claude` across `bin/mcp.mjs`, Antigravity plugin `scripts/mcp-server.mjs`, `src/web-server.mjs`, `:3858` `src/web-ui.html`, `src/embed-card.html`, and plugin `assets/cockpit.html` / `assets/subagent-card.html`, with a live "auto-attached files/folders" status badge (`.aa-badge`).
+
+## [2.5.0] - 2026-12-09
+
+### Added
+- **Controlled Closed-Loop Verification (`src/verify-loop.mjs`, `--verify-*` & `loop` subcommand)**:
+  - Host-authoritative verification loop (`runVerifiedClosedLoop`) chaining Turn 0 and up to `--verify-max-rounds` (`1..5`, default `2`) follow-up QA rounds over the same `--session`, attaching sandbox-validated `--verify-file` artifacts on every round.
+  - Mutually exclusive host-controlled command sources: `--verify-preset <name>` (loaded strictly from `--tool-config` or `~/.config/web-ai-subagent/tool-bridge.json` `verifyPresets`, never from `--workspace`), `--verify-script <path>` (validated via `validateSandboxedFilePath`), or `--verify-bin <cmd>` with repeatable `--verify-arg`.
+  - Runs with `shell: false`, minimal scrubbed child `env`, `redactSecrets()` scrubbing on both `stdout` and `stderr`, randomized `<untrusted_data_<16hex>>` wrapping (`12 KiB` cap), and fail-closed verdict evaluation (`exitCode !== 0` or `failRegex` forces rework even if pass text appears).
+  - Emits structured `VERIFY_ROUND_START`, `VERIFY_CMD_EXECUTED`, `VERIFY_ARTIFACT_ATTACHED`, `VERIFY_FEEDBACK_SENT`, `VERIFY_LOOP_PASSED`, and `VERIFY_LOOP_EXHAUSTED` events, streaming `[verify ...]` progress markers, and `verify_loop` summary in `--json` output.
+- **Per-Hop Tool Attachments & `outputFiles` Bridge Support**:
+  - `src/tools/bridge.mjs` supports optional `outputFiles: string[]` and `timeoutMs` up to `600_000` in explicit `tool-bridge.json` entries (resolving relative paths strictly inside `wsRoot`), plus top-level `verifyPresets`.
+  - `src/tools/loop.mjs` propagates `attachments` on `continue_hop` and `attached_files` on `hopRecord` / `TOOL_RESULT`.
+  - `src/ego-runner.mjs` parameterizes `uploadAttachedFiles(overrideFiles = null)` and uploads per-hop `attachments` cleanly before submitting follow-up tool hops.
+- **Precondition & Package Exports**:
+  - Added `INVALID_VERIFY_MAX_ROUNDS`, `INVALID_VERIFY_TIMEOUT`, `VERIFY_CMD_INVALID`, `VERIFY_PRESET_NOT_FOUND`, `VERIFY_ARTIFACT_INVALID`, and `INVALID_VERIFY_PASS_REGEX` precondition error codes, plus `./verify-loop` export in `package.json` and `src/index.mjs`.
+
 ## [2.4.0] - 2026-12-09
 
 ### Added

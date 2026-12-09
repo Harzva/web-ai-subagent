@@ -22,13 +22,15 @@ import {
 } from "./gemini.mjs";
 import { CHATGPT_ADAPTER, normalizeChatGptMode } from "./chatgpt.mjs";
 import { DEEPSEEK_ADAPTER, normalizeDeepSeekMode } from "./deepseek.mjs";
+import { CLAUDE_ADAPTER, normalizeClaudeMode } from "./claude.mjs";
 
-const BUILTIN_PROVIDERS = new Set(["gemini", "chatgpt", "deepseek"]);
+const BUILTIN_PROVIDERS = new Set(["gemini", "chatgpt", "deepseek", "claude"]);
 
 export const ADAPTERS = {
   gemini: GEMINI_ADAPTER,
   chatgpt: CHATGPT_ADAPTER,
   deepseek: DEEPSEEK_ADAPTER,
+  claude: CLAUDE_ADAPTER,
 };
 
 export function getAdapter(provider) {
@@ -47,6 +49,7 @@ export function normalizeAdapterMode(provider, flags = {}) {
   if (key === "gemini") return normalizeGeminiMode(flags);
   if (key === "chatgpt") return normalizeChatGptMode(flags);
   if (key === "deepseek") return normalizeDeepSeekMode(flags);
+  if (key === "claude") return normalizeClaudeMode(flags);
   const adapter = ADAPTERS[key];
   if (!adapter) {
     throw new Error(
@@ -225,4 +228,6 @@ export {
   normalizeChatGptMode,
   DEEPSEEK_ADAPTER,
   normalizeDeepSeekMode,
+  CLAUDE_ADAPTER,
+  normalizeClaudeMode,
 };

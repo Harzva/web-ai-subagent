@@ -1,5 +1,8 @@
 export * from "./lock-store.mjs";
 export * from "./run-spec.mjs";
+export * from "./verify-loop.mjs";
+export * from "./folder-mount.mjs";
+export * from "./auto-attach.mjs";
 export * from "./telemetry.mjs";
 export * from "./clipboard-hook.mjs";
 export * from "./ego-runner.mjs";
@@ -87,6 +90,7 @@ export {
 export { GEMINI_ADAPTER, normalizeGeminiMode, classifyFilesForGeminiInputs } from "./adapters/gemini.mjs";
 export { CHATGPT_ADAPTER, normalizeChatGptMode } from "./adapters/chatgpt.mjs";
 export { DEEPSEEK_ADAPTER, normalizeDeepSeekMode } from "./adapters/deepseek.mjs";
+export { CLAUDE_ADAPTER, normalizeClaudeMode } from "./adapters/claude.mjs";
 export {
   ADAPTER_SCHEMA_VERSION,
   REQUIRED_SELECTOR_SLOTS,

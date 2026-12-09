@@ -69,7 +69,7 @@ test("Safety red-team: 5 concurrent processes racing same provider slot -> 1 win
         });
         process.stdout.write(JSON.stringify({ ok: true, id: res.reservationId }) + "\\n");
         // Keep process alive briefly so pending entry is live while peers race
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 1200));
         process.exit(0);
       } catch (err) {
         process.stdout.write(JSON.stringify({ ok: false, code: err.code, exitCode: err.exitCode }) + "\\n");

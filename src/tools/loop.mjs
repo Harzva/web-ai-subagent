@@ -824,6 +824,8 @@ export async function evaluateHopOutput({
   );
   loopState.redactionsCount += hopRedactions;
 
+  const attachments = Array.isArray(execRes.attachments) ? execRes.attachments : [];
+
   const hopRecord = {
     hop: nextHopCount,
     call_id: call.call_id,
@@ -835,6 +837,7 @@ export async function evaluateHopOutput({
     duration_ms: durationMs,
     truncated: Boolean(envelope.truncated),
     redactions_count: hopRedactions,
+    attached_files: attachments,
     is_final_hop: isFinalHop,
     ts: new Date().toISOString(),
   };
@@ -853,6 +856,7 @@ export async function evaluateHopOutput({
     duration_ms: durationMs,
     truncated: Boolean(envelope.truncated),
     redactions_count: hopRedactions,
+    attached_files: attachments,
     is_final_hop: isFinalHop,
   });
 
@@ -861,6 +865,7 @@ export async function evaluateHopOutput({
     prompt: envelope.prompt,
     envelope,
     hopRecord,
+    attachments,
     nextNonce,
     isFinalHop,
     remainingQuota: quota.remaining_min,

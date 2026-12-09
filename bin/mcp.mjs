@@ -69,7 +69,7 @@ async function runStandaloneStdioMcpServer() {
     approvalsMod = null;
   }
 
-  let pkgVersion = "2.4.0";
+  let pkgVersion = "2.6.0";
   try {
     pkgVersion = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")).version || pkgVersion;
   } catch {
@@ -164,6 +164,7 @@ async function runStandaloneStdioMcpServer() {
       redactions_count: Number(result?.redactions_count ?? st.redactions_count ?? 0) || 0,
       pending_approval: pendingApproval,
       workspace_changes: result?.workspace_changes ?? st.workspace_changes ?? null,
+      verify_loop: result?.verify_loop ?? st.verify_loop ?? null,
       gemini_plus: Boolean(result?.gemini_plus ?? st.gemini_plus),
       gemini_tool: result?.gemini_tool ?? st.gemini_tool ?? null,
       gemini_apps: Array.isArray(result?.gemini_apps)
@@ -225,6 +226,12 @@ async function runStandaloneStdioMcpServer() {
       args.push("--gemini-app", spec.geminiApps.join(","));
     }
     for (const fp of spec.filePaths || []) args.push("--file", fp);
+    for (const dp of spec.dirs || []) args.push("--dir", dp);
+    for (const ad of spec.allowDirs || []) args.push("--allow-dir", ad);
+    if (spec.autoAttachPaths) args.push("--auto-attach-paths", spec.autoAttachPaths);
+    if (Number.isInteger(spec.maxAutoAttachRetries)) {
+      args.push("--max-auto-attach-retries", String(spec.maxAutoAttachRetries));
+    }
     if (spec.timeoutSec) args.push("--timeout-sec", String(Math.round(spec.timeoutSec)));
     if (meta) args.push("--meta-json", JSON.stringify(meta));
 
@@ -261,14 +268,14 @@ async function runStandaloneStdioMcpServer() {
       name: "web_ai_dispatch",
       title: "Dispatch Web AI Subagent",
       description:
-        "Dispatch logged-in Web Gemini, ChatGPT, and/or DeepSeek as zero-API-cost local AI subagents (Ego Lite default or Chrome/Edge CDP) with conversation resume/auto-routing, artifact downloads, Safe/Turbo guardrails, and USD savings telemetry.",
+        "Dispatch logged-in Web Claude, Gemini, ChatGPT, and/or DeepSeek as zero-API-cost local AI subagents (Ego Lite default or Chrome/Edge CDP) with unified file/folder mounting, auto-attach self-healing, conversation resume/auto-routing, artifact downloads, Safe/Turbo guardrails, and USD savings telemetry.",
       inputSchema: {
         type: "object",
         properties: {
-          provider: { type: "string", enum: ["gemini", "gemini-plus", "chatgpt", "deepseek", "both", "all"], default: "both" },
+          provider: { type: "string", enum: ["gemini", "gemini-plus", "chatgpt", "deepseek", "claude", "both", "all"], default: "both" },
           prompt: { type: "string" },
           mode: { type: "string", enum: ["standard", "search", "task", "deep_research"], default: "search" },
-          model: { type: "string", enum: ["hydrogen", "carbon", "neon", "auto"], default: "hydrogen" },
+          model: { type: "string", enum: ["hydrogen", "carbon", "neon", "opus", "sonnet", "haiku", "auto"], default: "hydrogen" },
           thinking: { type: "string", enum: ["on", "low", "medium", "high", "off"] },
           local_bridge: { type: "string", enum: ["auto", "require", "off"] },
           gemini_tool: { type: "string", enum: ["canvas", "image", "video", "music"], description: "Gemini Plus tool mode (Canvas, image/video/music generation)." },
@@ -293,6 +300,9 @@ async function runStandaloneStdioMcpServer() {
           safety: { type: "string", enum: ["safe", "turbo"] },
           accept_risk: { type: "boolean" },
           files: { type: "array", items: { type: "string" } },
+          dirs: { type: "array", items: { type: "string" }, description: "Local folder path(s) to mount with security filtering (TREE.md + filtered files or zero-dep ZIP)." },
+          auto_attach_paths: { type: "string", enum: ["auto", "off"], default: "auto", description: "Auto-detect & self-heal referenced local file/folder paths inside explicit --allow-dir/--workspace." },
+          max_auto_attach_retries: { type: "integer", minimum: 0, maximum: 3, default: 1, description: "Max reactive follow-up self-heal retries when a web AI reports unreadable local paths (0..3)." },
           wait: { type: "boolean", default: false },
           timeout_sec: { type: "integer" },
         },
@@ -317,11 +327,11 @@ async function runStandaloneStdioMcpServer() {
       name: "web_ai_sessions",
       title: "List or Inspect Web AI Sessions",
       description:
-        "Read-only lookup of local conversation sessions across Gemini, ChatGPT, and DeepSeek (filter by provider/topic or inspect a single ref).",
+        "Read-only lookup of local conversation sessions across Gemini, ChatGPT, DeepSeek, and Claude (filter by provider/topic or inspect a single ref).",
       inputSchema: {
         type: "object",
         properties: {
-          provider: { type: "string", enum: ["gemini", "chatgpt", "deepseek"] },
+          provider: { type: "string", enum: ["gemini", "chatgpt", "deepseek", "claude"] },
           topic: { type: "string" },
           ref: { type: "string", description: "Optional session_id, conversation_id, conversation_url, or job_id to inspect." },
           limit: { type: "integer", default: 25 },
@@ -462,12 +472,21 @@ async function runStandaloneStdioMcpServer() {
         const isGeminiPlusAlias = providerChoice === "gemini-plus";
         const targets =
           providerChoice === "all"
-            ? ["gemini", "chatgpt", "deepseek"]
+            ? ["gemini", "chatgpt", "deepseek", "claude"]
             : providerChoice === "both"
               ? ["gemini", "chatgpt"]
               : [isGeminiPlusAlias ? "gemini" : providerChoice];
         const requestedMode = String(args.mode || "search").trim().toLowerCase();
         const files = Array.isArray(args.files) ? args.files : [];
+        const dirs = Array.isArray(args.dirs)
+          ? args.dirs.map((d) => String(d || "").trim()).filter(Boolean)
+          : typeof args.dirs === "string" && args.dirs.trim()
+            ? [args.dirs.trim()]
+            : [];
+        const autoAttachPaths = args.auto_attach_paths ?? "auto";
+        const maxAutoAttachRetries = Number.isInteger(args.max_auto_attach_retries)
+          ? args.max_auto_attach_retries
+          : 1;
         const batchId = `mcp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
         const downloadArtifacts = args.download_artifacts !== false;
         const tools = typeof args.tools === "string" && args.tools.trim() ? args.tools.trim() : "none";
@@ -489,6 +508,7 @@ async function runStandaloneStdioMcpServer() {
         for (const p of targets) {
           const isGem = p === "gemini";
           const isDs = p === "deepseek";
+          const isClaude = p === "claude";
           let modeForP = requestedMode;
           if (!isGem && modeForP === "task") modeForP = "standard";
           if (isDs && modeForP === "deep_research") modeForP = "search";
@@ -497,8 +517,8 @@ async function runStandaloneStdioMcpServer() {
             {
               provider: p,
               mode: modeForP,
-              model: isGem ? (args.model || "hydrogen") : undefined,
-              thinking: isGem || isDs ? args.thinking : undefined,
+              model: isGem ? (args.model || "hydrogen") : isClaude ? args.model : undefined,
+              thinking: isGem || isDs || isClaude ? args.thinking : undefined,
               localBridge: isGem ? args.local_bridge : undefined,
               geminiPlus: isGem && (isGeminiPlusAlias || Boolean(geminiTool) || geminiApps.length > 0),
               geminiTool: isGem ? geminiTool : null,
@@ -517,10 +537,14 @@ async function runStandaloneStdioMcpServer() {
               safety: args.safety,
               acceptRisk: Boolean(args.accept_risk),
               files,
+              dirs,
+              autoAttachPaths,
+              maxAutoAttachRetries,
+              prompt,
               timeoutSec: args.timeout_sec,
               source: "workbench",
             },
-            { stateDir, enforceAllowedRoots: true }
+            { stateDir, enforceAllowedRoots: true, prompt }
           );
           results.push(
             submitViaCli(

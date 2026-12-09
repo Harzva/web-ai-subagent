@@ -219,6 +219,9 @@ export function createToolRegistry({
         originalBytes: prepared.originalBytes,
         redactionsCount,
         kinds,
+        ...(Array.isArray(rawRes?.attachments) && rawRes.attachments.length > 0
+          ? { attachments: rawRes.attachments }
+          : {}),
         ...(rawRes && typeof rawRes === "object" && rawRes.path
           ? {
               write_record: {

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getRealHome, resolveStateDir } from "../config/paths.mjs";
+import { getDevspaceAllowedRoots } from "../devspace-roots.mjs";
 import { SAFETY_ERROR_CODES } from "./types.mjs";
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB per file
@@ -72,6 +73,12 @@ export function getDefaultAllowedRoots({ stateDir, extraDirs = [] } = {}) {
     .split(path.delimiter)
     .map((s) => s.trim())
     .filter(Boolean);
+  let devspaceRoots = [];
+  try {
+    devspaceRoots = getDevspaceAllowedRoots({ homeDir: realHome });
+  } catch {
+    devspaceRoots = [];
+  }
   const candidates = [
     path.join(resolvedState, "staging"),
     path.join(realHome, "Downloads"),
@@ -80,6 +87,7 @@ export function getDefaultAllowedRoots({ stateDir, extraDirs = [] } = {}) {
     path.join(realHome, "WorkBuddy"),
     os.tmpdir(),
     ...envRoots,
+    ...devspaceRoots,
     ...(Array.isArray(extraDirs) ? extraDirs : []),
   ];
   const roots = [];

@@ -2,7 +2,7 @@
 
 # `web-ai-subagent`
 
-**将已登录的 Google Gemini、ChatGPT 与 DeepSeek 网页订阅变成零 API 费用的本地 AI 子代理。**
+**将已登录的 Claude、Google Gemini、ChatGPT 与 DeepSeek 网页订阅变成零 API 费用的本地 AI 子代理。**
 
 [English](./README.md) | **简体中文**
 
@@ -14,9 +14,22 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-8b5cf6?style=flat-square)](./bin/mcp.mjs)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-f59e0b?style=flat-square)](./SKILL.md)
 
-零外部依赖 · 默认 Ego Lite + Node 22 CDP · 双向白名单本地技能/工具桥接 · 多轮续聊与摘要自动路由 · 沙箱产出自动下载 · 安全/狂暴双档护栏 · DevSpace 省钱遥测
+零外部依赖 · 默认 Ego Lite + Node 22 CDP · 全平台文件与文件夹安全挂载 · 读取失败自动补传自愈闭环 · 双向白名单本地技能/工具桥接 · 受控闭环校验 · 多轮续聊与摘要自动路由 · 沙箱产出自动下载 · 安全/狂暴双档护栏 · DevSpace 省钱遥测
 
 </div>
+
+---
+
+## 💬 一句话提示词版本（直接发给你的 AI Agent）
+
+不想手动读文档或记 CLI 参数？直接把下面**一句话**发给你的 AI 编程助手（Antigravity、Codex、Claude Code、Cursor、OpenCode 等）：
+
+- **一句话安装并接入（推荐首次使用）**：
+  > 请帮我全局安装 `web-ai-subagent`（`npm install -g web-ai-subagent`，源码仓 `https://github.com/Harzva/web-ai-subagent`），运行 `web-ai-subagent doctor --json` 检查本机 Ego Lite 或 Chrome CDP 浏览器驱动，并把它的 `SKILL.md` 与 `web-ai-subagent-mcp` MCP 服务接入当前环境，完成后回报就绪状态。
+- **一句话四端并行调研**：
+  > 用 `web-ai-subagent` 并行调用我已登录的 Gemini、ChatGPT、DeepSeek 和 Claude（`compare --all --search`）调研「你的主题」，汇总关键差异与可执行结论。
+- **一句话挂载目录审查代码**：
+  > 用 `web-ai-subagent` 挂载当前项目目录（`--dir .` 或 `--tools readonly --workspace .`）让我已登录的网页 AI 审查核心代码并给出可执行改动清单。
 
 ---
 
@@ -27,7 +40,8 @@
 | ✨ **Gemini** (`gemini.google.com`) | ✅ | 标准对话、联网搜索、Deep Research、任务模式 (`--task`)、思考等级 低/中/高、本机桥接检测、静默多文件上传、多轮续聊 | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
 | 🌟 **Gemini Plus** (`--provider gemini-plus`) | ✅ | 原生 `@关联应用` / `@skill`（`@Drive`/`@Docs`/`@Notebook`/`@Gmail`/`@skill`）、`Canvas` 与 `制作图片` 高清产出自动下载（`--gemini-tool` / `--gemini-app`） | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
 | 💬 **ChatGPT** (`chatgpt.com`) | ✅ | 标准对话、原生联网搜索、Deep Research、静默多文件上传、Code Interpreter 产出自动下载、多轮续聊 | [`src/adapters/chatgpt.mjs`](./src/adapters/chatgpt.mjs) |
-| 🧠 **DeepSeek** (`chat.deepseek.com`) | ✅ | 标准对话、深度思考 (`--thinking on/off`)、智能搜索 (`--search`)、静默文件上传、多轮续聊 | [`src/adapters/deepseek.mjs`](./src/adapters/deepseek.mjs) |
+| 🧠 **DeepSeek** (`chat.deepseek.com`) | ✅ | 标准对话、深度思考 (`--thinking on/off`)、智能搜索 (`--search`)、静默文件与过滤目录上传、多轮续聊 | [`src/adapters/deepseek.mjs`](./src/adapters/deepseek.mjs) |
+| 🟠 **Claude** (`claude.ai`) | ✅ | 标准对话、联网搜索、Research、模型切换 (`opus`/`sonnet`/`haiku`)、扩展思考、静默文件与过滤目录上传、`/chat/<id>` 多轮续聊 | [`src/adapters/claude.mjs`](./src/adapters/claude.mjs) |
 | 🌙 **Kimi** (`kimi.com`) | 🚧 | 规划中 · 超长文档解析、Kimi Researcher 与 PPT/文档导出下载 *（欢迎 PR）* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 | 🫧 **腾讯元宝** (`yuanbao.tencent.com`) | 🚧 | 规划中 · 微信公众号文章实时检索与中文深度综述 *（欢迎 PR）* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 | ⚡ **Grok** (`grok.com`) | 🚧 | 规划中 · X (Twitter) 实时动态与开发者信号追踪 *（欢迎 PR）* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
@@ -36,7 +50,7 @@
 | 🫛 **豆包 Doubao** (`doubao.com`) | 🚧 | 规划中 · 中文写作、文档分析与生图产出下载 *（欢迎 PR）* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 | 🕹️ **Manus / Genspark / 扣子空间 / AutoGLM** | 🚧 | 规划中 · 长周期自主网页智能体与异步产物本地交接 *（欢迎 PR）* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 
-> **诚实边界说明**：鉴于 `Claude.ai` 对自动化访问具有严格的平台策略，本项目默认不包含 `Claude.ai` 网页自动化适配；建议直接使用官方 Claude CLI 或 Anthropic API。
+> **安全红线说明**：全部 4 个内置适配器（Gemini、ChatGPT、DeepSeek、Claude）均严格遵守 Safe/Turbo 频率账本、单通道互斥锁与零绕过登录/验证码原则；遇到登录或人机验证挑战时一律暂停并交由人工接管。
 
 ---
 
@@ -141,7 +155,8 @@ web-ai-subagent run \
 | ✍️ **`fs_write` / `fs_patch` + Git 审计** | `write` | ✅ | 纯后端原子写改（仅 `--tools write` 开启，绝不在 `readonly`/`none` 暴露）；挂起前生成 Unified Diff、`__NEW_FILE__` 与 SHA-256 TOCTOU 防护及 `workspace_changes` Git 变更审计 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 🧩 **`skill_list` / `skill_read`** | `read` | ✅ | 默认零暴露；仅允许读取 `--allow-skill` 白名单内的 `SKILL.md` 与 `references/**` 并经脱敏器清洗 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 📄 **`skill_markitdown` / `skill_aihot`** | `read` | ✅ | 仅在宿主机实测探测可用时才暴露的内置只读预设；`shell: false`、最小清洗环境变量、禁止 URL | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
-| ⚙️ **自定义 `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | 仅从 `--tool-config` 或 `~/.config/web-ai-subagent/tool-bridge.json` 加载（绝不从 `--workspace` 自动加载）；缺省风险级别为 `exec` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| ⚙️ **自定义 `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | 仅从 `--tool-config` 或 `~/.config/web-ai-subagent/tool-bridge.json` 加载（绝不从 `--workspace` 自动加载）；支持 `outputFiles`、`timeoutMs`（最高 `600s`）与 `verifyPresets`；缺省风险级别为 `exec` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 🔁 **受控闭环校验（`--verify-*` / `loop`）** | 宿主受控执行 | ✅ | 运行宿主白名单 QA 脚本/预设（`shell: false`、脱敏后 `<untrusted_data_...>` 隔离包裹），每轮自动附加 `--verify-file` 质检产物，基于退出码与正则严格 fail-closed 判定（`1..5` 轮） | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 🛑 **`WAITING_HUMAN` 人工审批门禁** | `write` \| `exec` | ✅ | 即使在狂暴模式下也绝不自动执行；立即释放标签页与互斥锁（0 秒占锁）；原子 CAS `--yes`/`--no`/`--abort` 并复核 TOCTOU 文件哈希 | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 
 ```bash
@@ -172,6 +187,16 @@ web-ai-subagent approve <jobId> <callId> --yes|--no|--abort
 # Gemini Plus：Canvas / 制作图片自动下载 + @关联应用
 web-ai-subagent run --provider gemini-plus --gemini-tool image --prompt "绘制极简系统架构图" --json
 web-ai-subagent run --provider gemini-plus --gemini-app drive,docs,notebook --gemini-tool canvas --prompt "基于 Drive 文档起草 Q4 方案" --json
+
+# 受控闭环校验（宿主跑本地质检脚本 + 自动回传质检图/日志并按轮次续聊验收）
+web-ai-subagent run \
+  --provider gemini --model neon \
+  --verify-script ./scripts/qa.sh \
+  --verify-file ./qa/contact_sheet.jpg \
+  --verify-max-rounds 3 \
+  --stream-text \
+  --prompt "检查渲染结果并指出需要修改的问题。"
+web-ai-subagent loop --provider deepseek --verify-preset ui-qa --prompt "核验最新构建结果。" --json
 ```
 
 ---

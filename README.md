@@ -2,7 +2,7 @@
 
 # `web-ai-subagent`
 
-**Turn your logged-in Gemini, ChatGPT & DeepSeek web subscriptions into zero-API-cost local AI subagents.**
+**Turn your logged-in Claude, Gemini, ChatGPT & DeepSeek web subscriptions into zero-API-cost local AI subagents.**
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -14,9 +14,22 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-8b5cf6?style=flat-square)](./bin/mcp.mjs)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-f59e0b?style=flat-square)](./SKILL.md)
 
-Zero runtime dependencies · Ego Lite default + Node 22 CDP · Bidirectional Local Tool/Skill Bridge · Multi-Turn Resume & Auto-Routing · Sandboxed Artifact Downloads · Safe / Turbo Guardrails · DevSpace `$ Saved` Telemetry
+Zero runtime dependencies · Ego Lite default + Node 22 CDP · Unified File & Filtered Folder Mounting · Auto-Attach Self-Healing Loop · Bidirectional Local Tool/Skill Bridge · Controlled Closed-Loop Verification · Multi-Turn Resume & Auto-Routing · Sandboxed Artifact Downloads · Safe / Turbo Guardrails · DevSpace `$ Saved` Telemetry
 
 </div>
+
+---
+
+## 💬 One-Sentence Agent Prompt (Zero-Friction Setup & Use)
+
+Prefer letting your AI coding agent handle everything? Copy and paste **one sentence** into Antigravity, Codex, Claude Code, Cursor, or OpenCode:
+
+- **One-sentence install & setup**:
+  > Install `web-ai-subagent` globally (`npm install -g web-ai-subagent`, repo: `https://github.com/Harzva/web-ai-subagent`), run `web-ai-subagent doctor --json` to verify my Ego Lite or Chrome CDP browser driver, wire up its `SKILL.md` and `web-ai-subagent-mcp` MCP server for this agent, and report readiness.
+- **One-sentence 4-way parallel research**:
+  > Use `web-ai-subagent` (`compare --all --search`) to run my logged-in Gemini, ChatGPT, DeepSeek, and Claude web subscriptions in parallel on "<your topic>" and synthesize the trade-offs.
+- **One-sentence workspace review**:
+  > Use `web-ai-subagent` with `--dir .` (or `--tools readonly --workspace .`) to have my logged-in web AI inspect this repo and return an actionable review.
 
 ---
 
@@ -27,7 +40,8 @@ Zero runtime dependencies · Ego Lite default + Node 22 CDP · Bidirectional Loc
 | ✨ **Gemini** (`gemini.google.com`) | ✅ | Standard, Web Search, Deep Research, Task Mode, Thinking L/M/H, Local Bridge detection, Silent Multi-File Upload, Multi-Turn Resume | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
 | 🌟 **Gemini Plus** (`--provider gemini-plus`) | ✅ | Native `@app` / `@skill` picker (`@Drive`, `@Docs`, `@Notebook`, `@Gmail`, `@skill`), `Canvas`, & `制作图片` / Image Generation Auto-Download (`--gemini-tool`, `--gemini-app`) | [`src/adapters/gemini.mjs`](./src/adapters/gemini.mjs) |
 | 💬 **ChatGPT** (`chatgpt.com`) | ✅ | Standard, Native Web Search, Deep Research, Silent Upload, Code Interpreter Auto-Download, Multi-Turn Resume | [`src/adapters/chatgpt.mjs`](./src/adapters/chatgpt.mjs) |
-| 🧠 **DeepSeek** (`chat.deepseek.com`) | ✅ | Standard, DeepThink (`深度思考`), Web Search (`智能搜索`), Silent Upload, Multi-Turn Resume | [`src/adapters/deepseek.mjs`](./src/adapters/deepseek.mjs) |
+| 🧠 **DeepSeek** (`chat.deepseek.com`) | ✅ | Standard, DeepThink (`深度思考`), Web Search (`智能搜索`), Silent File & Filtered Folder Upload, Multi-Turn Resume | [`src/adapters/deepseek.mjs`](./src/adapters/deepseek.mjs) |
+| 🟠 **Claude** (`claude.ai`) | ✅ | Standard, Web Search, Research, Model Picker (`opus`/`sonnet`/`haiku`), Extended Thinking, Silent File & Filtered Folder Upload, `/chat/<id>` Resume | [`src/adapters/claude.mjs`](./src/adapters/claude.mjs) |
 | 🌙 **Kimi** (`kimi.com`) | 🚧 | Planned · Long-document ingestion, Kimi Researcher & PPT/Doc export downloads *(PR Welcome)* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 | 🫧 **Tencent Yuanbao** (`yuanbao.tencent.com`) | 🚧 | Planned · Real-time WeChat Official Account article search *(PR Welcome)* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 | ⚡ **Grok** (`grok.com`) | 🚧 | Planned · Real-time X (Twitter) discourse & developer signal tracking *(PR Welcome)* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
@@ -36,7 +50,7 @@ Zero runtime dependencies · Ego Lite default + Node 22 CDP · Bidirectional Loc
 | 🫛 **Doubao** (`doubao.com`) | 🚧 | Planned · Chinese writing, document analysis & image generation *(PR Welcome)* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 | 🕹️ **Manus / Genspark / Coze Space / AutoGLM** | 🚧 | Planned · Long-horizon autonomous web agents with async artifact handoff *(PR Welcome)* | [`docs/ADAPTER-PROTOCOL.md`](./docs/ADAPTER-PROTOCOL.md) |
 
-> **Honest Scope Note**: `Claude.ai` is intentionally excluded from default built-in web automation due to strict anti-automation policies; please use the official Claude CLI or Anthropic API instead.
+> **Guardrail Scope Note**: All 4 built-in adapters (Gemini, ChatGPT, DeepSeek, and Claude) strictly honor Safe/Turbo rate ledgers, per-provider single-flight locks, and zero login/CAPTCHA/rate-limit bypass — whenever an auth or verification challenge appears, the subagent pauses cleanly for human handoff.
 
 ---
 
@@ -141,7 +155,8 @@ Opt-in (`--tools none` by default) host-authoritative multi-hop tool calling let
 | ✍️ **`fs_write` / `fs_patch` + Git Audit** | `write` | ✅ | Pure-backend atomic writes (`--tools write` only, never in `readonly`/`none`); pre-park Unified Diff preview, `"__NEW_FILE__"` & SHA-256 TOCTOU defense, `workspace_changes` Git audit | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 🧩 **`skill_list` / `skill_read`** | `read` | ✅ | Zero skills exposed by default; reads only opted-in `--allow-skill` `SKILL.md` & `references/**` through secret redactor | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 📄 **`skill_markitdown` / `skill_aihot`** | `read` | ✅ | Built-in read-only CLI presets advertised only when probed on host; `shell: false`, minimal scrubbed `env`, no URLs | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
-| ⚙️ **Custom `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | Loaded only from `--tool-config` or `~/.config/web-ai-subagent/tool-bridge.json` (never from `--workspace`); defaults to `risk: "exec"` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| ⚙️ **Custom `tool-bridge.json`** | `read` \| `write` \| `exec` | ✅ | Loaded only from `--tool-config` or `~/.config/web-ai-subagent/tool-bridge.json` (never from `--workspace`); supports `outputFiles`, `timeoutMs` (up to `600s`), & `verifyPresets`; defaults to `risk: "exec"` | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
+| 🔁 **Closed-Loop Verification (`--verify-*` / `loop`)** | host `exec` | ✅ | Runs host-whitelisted QA scripts/presets (`shell: false`, scrubbed `<untrusted_data_...>` output), attaches `--verify-file` QA artifacts per round, fail-closed exit/regex verdict (`1..5` rounds) | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 | 🛑 **`WAITING_HUMAN` Approval Gate** | `write` \| `exec` | ✅ | Never auto-runs even in Turbo; immediately releases tab & lock (`0s` hold); atomic CAS `--yes`/`--no`/`--abort` with TOCTOU hash checks | [`docs/TOOL-BRIDGE.md`](./docs/TOOL-BRIDGE.md) |
 
 ```bash
@@ -172,6 +187,16 @@ web-ai-subagent approve <jobId> <callId> --yes|--no|--abort
 # Gemini Plus: Canvas / Image auto-download + @app mentions
 web-ai-subagent run --provider gemini-plus --gemini-tool image --prompt "Draw a crisp system diagram" --json
 web-ai-subagent run --provider gemini-plus --gemini-app drive,docs,notebook --gemini-tool canvas --prompt "Draft Q4 memo" --json
+
+# Controlled Closed-Loop Verification (run host QA script + attach visual/log artifacts across rounds)
+web-ai-subagent run \
+  --provider gemini --model neon \
+  --verify-script ./scripts/qa.sh \
+  --verify-file ./qa/contact_sheet.jpg \
+  --verify-max-rounds 3 \
+  --stream-text \
+  --prompt "Review the render and fix any layout issues."
+web-ai-subagent loop --provider deepseek --verify-preset ui-qa --prompt "Verify latest build." --json
 ```
 
 ---

@@ -52,8 +52,8 @@ const {
   appendEvent,
 } = lockStore;
 
-const ALL_PROVIDERS = new Set([...VALID_PROVIDERS, "deepseek"]);
-const PROVIDER_LIST = ["gemini", "chatgpt", "deepseek"];
+const ALL_PROVIDERS = new Set([...VALID_PROVIDERS, "deepseek", "claude"]);
+const PROVIDER_LIST = ["gemini", "chatgpt", "deepseek", "claude"];
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -179,6 +179,7 @@ function resolveEgoBrowserBin() {
 function providerDisplayName(provider) {
   if (provider === "chatgpt") return "ChatGPT";
   if (provider === "deepseek") return "DeepSeek";
+  if (provider === "claude") return "Claude";
   return "Gemini";
 }
 
@@ -337,6 +338,7 @@ function fallbackSafetySnapshot(stateDir) {
         gemini: { ...zeroUsage },
         chatgpt: { ...zeroUsage },
         deepseek: { ...zeroUsage },
+        claude: { ...zeroUsage },
       },
     },
   };
@@ -507,12 +509,47 @@ function extractToolLoopMeta(stateObj, resultObj = null) {
       stateObj?.geminiPlus ??
       Boolean(geminiTool || geminiApps.length > 0)
   );
+  const verifyLoop =
+    resultObj?.verify_loop ??
+    resultObj?.verifyLoop ??
+    stateObj?.verify_loop ??
+    stateObj?.verifyLoop ??
+    null;
+  const dirs = Array.isArray(resultObj?.dirs)
+    ? resultObj.dirs
+    : Array.isArray(stateObj?.dirs)
+      ? stateObj.dirs
+      : [];
+  const mountedDirs = Array.isArray(resultObj?.mounted_dirs)
+    ? resultObj.mounted_dirs
+    : Array.isArray(stateObj?.mounted_dirs)
+      ? stateObj.mounted_dirs
+      : [];
+  const autoAttachPaths =
+    resultObj?.auto_attach_paths ??
+    stateObj?.auto_attach_paths ??
+    "auto";
+  const maxAutoAttachRetries = Number.isInteger(resultObj?.max_auto_attach_retries)
+    ? resultObj.max_auto_attach_retries
+    : Number.isInteger(stateObj?.max_auto_attach_retries)
+      ? stateObj.max_auto_attach_retries
+      : 1;
+  const autoAttach =
+    resultObj?.auto_attach ??
+    stateObj?.auto_attach ??
+    null;
   return {
     tool_hops: toolHops,
     hop_count: hopCount,
     redactions_count: redactionsCount,
     pending_approval: pendingApproval,
     workspace_changes: workspaceChanges,
+    verify_loop: verifyLoop,
+    dirs,
+    mounted_dirs: mountedDirs,
+    auto_attach_paths: autoAttachPaths,
+    max_auto_attach_retries: maxAutoAttachRetries,
+    auto_attach: autoAttach,
     gemini_plus: geminiPlus,
     gemini_tool: geminiTool,
     gemini_apps: geminiApps,
@@ -1117,6 +1154,60 @@ function appendToolsCliArgs(args, spec, rawBody = {}) {
   if (rawGeminiApps.length > 0) {
     args.push("--gemini-app", rawGeminiApps.join(","));
   }
+  const verifyPreset = rawBody.verify_preset ?? rawBody.verifyPreset;
+  if (typeof verifyPreset === "string" && verifyPreset.trim()) {
+    args.push("--verify-preset", verifyPreset.trim());
+  }
+  const verifyScript = rawBody.verify_script ?? rawBody.verifyScript;
+  if (typeof verifyScript === "string" && verifyScript.trim()) {
+    args.push("--verify-script", verifyScript.trim());
+  }
+  const verifyBin = rawBody.verify_bin ?? rawBody.verifyBin;
+  if (typeof verifyBin === "string" && verifyBin.trim()) {
+    args.push("--verify-bin", verifyBin.trim());
+  }
+  const rawVerifyArgs = Array.isArray(rawBody.verify_args ?? rawBody.verifyArgs)
+    ? (rawBody.verify_args ?? rawBody.verifyArgs)
+    : [];
+  for (const va of rawVerifyArgs) {
+    if (va !== undefined && va !== null && String(va) !== "") {
+      args.push("--verify-arg", String(va));
+    }
+  }
+  const rawVerifyFiles = Array.isArray(rawBody.verify_files ?? rawBody.verifyFiles)
+    ? (rawBody.verify_files ?? rawBody.verifyFiles)
+    : typeof (rawBody.verify_files ?? rawBody.verifyFiles) === "string"
+      ? String(rawBody.verify_files ?? rawBody.verifyFiles).split(/[\n,]/).map((s) => s.trim()).filter(Boolean)
+      : [];
+  for (const vf of rawVerifyFiles) {
+    if (typeof vf === "string" && vf.trim()) {
+      args.push("--verify-file", vf.trim());
+    }
+  }
+  const verifyMaxRounds = Number(rawBody.verify_max_rounds ?? rawBody.verifyMaxRounds);
+  if (Number.isInteger(verifyMaxRounds) && verifyMaxRounds >= 1 && verifyMaxRounds <= 5) {
+    args.push("--verify-max-rounds", String(verifyMaxRounds));
+  }
+  const verifyTimeoutSec = Number(rawBody.verify_timeout_sec ?? rawBody.verifyTimeoutSec);
+  if (Number.isInteger(verifyTimeoutSec) && verifyTimeoutSec >= 5 && verifyTimeoutSec <= 600) {
+    args.push("--verify-timeout-sec", String(verifyTimeoutSec));
+  }
+  const verifyPassRegex = rawBody.verify_pass_regex ?? rawBody.verifyPassRegex;
+  if (typeof verifyPassRegex === "string" && verifyPassRegex.trim()) {
+    args.push("--verify-pass-regex", verifyPassRegex.trim());
+  }
+  const verifyFailRegex = rawBody.verify_fail_regex ?? rawBody.verifyFailRegex;
+  if (typeof verifyFailRegex === "string" && verifyFailRegex.trim()) {
+    args.push("--verify-fail-regex", verifyFailRegex.trim());
+  }
+  const verifyPrompt = rawBody.verify_prompt ?? rawBody.verifyPrompt;
+  if (typeof verifyPrompt === "string" && verifyPrompt.trim()) {
+    args.push("--verify-prompt", verifyPrompt.trim());
+  }
+  const verifyCwd = rawBody.verify_cwd ?? rawBody.verifyCwd;
+  if (typeof verifyCwd === "string" && verifyCwd.trim()) {
+    args.push("--verify-cwd", verifyCwd.trim());
+  }
 }
 
 async function buildDoctorPayload(stateDir) {
@@ -1139,6 +1230,7 @@ async function buildDoctorPayload(stateDir) {
       gemini: getCircuitBreaker(stateDir, "gemini"),
       chatgpt: getCircuitBreaker(stateDir, "chatgpt"),
       deepseek: getCircuitBreaker(stateDir, "deepseek"),
+      claude: getCircuitBreaker(stateDir, "claude"),
     },
   };
 }
@@ -1686,7 +1778,7 @@ export function createWebServer({
         } else if (typeof body.providers === "string" && body.providers.trim()) {
           requestedProviders = body.providers.split(",").map((p) => p.trim().toLowerCase()).filter(Boolean);
         } else if (body.all === true) {
-          requestedProviders = ["gemini", "chatgpt", "deepseek"];
+          requestedProviders = ["gemini", "chatgpt", "deepseek", "claude"];
         }
         requestedProviders = Array.from(new Set(requestedProviders));
         const invalidProv = requestedProviders.find((p) => !ALL_PROVIDERS.has(p));
@@ -1695,7 +1787,7 @@ export function createWebServer({
             ok: false,
             error: {
               code: "INVALID_PROVIDER",
-              message: `Invalid provider in compare list: "${invalidProv || ""}". Expected gemini, chatgpt, or deepseek.`,
+              message: `Invalid provider in compare list: "${invalidProv || ""}". Expected gemini, chatgpt, deepseek, or claude.`,
               category: "PRECONDITION_ERROR",
             },
           });
@@ -1709,6 +1801,11 @@ export function createWebServer({
             ? body.files
             : typeof body.files === "string" && body.files.trim()
               ? [body.files.trim()]
+              : [];
+          const rawLocalDirs = Array.isArray(body.dirs)
+            ? body.dirs
+            : typeof body.dirs === "string" && body.dirs.trim()
+              ? body.dirs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean)
               : [];
           const combinedPaths = Array.from(
             new Set([...rawLocalFiles, ...stagedPaths].map((p) => String(p || "").trim()).filter(Boolean))
@@ -1728,6 +1825,10 @@ export function createWebServer({
             onApproval: body.on_approval ?? body.onApproval,
             allowDegraded: Boolean(body.allow_degraded ?? body.allowDegraded),
             files: combinedPaths,
+            dirs: rawLocalDirs,
+            autoAttachPaths: body.auto_attach_paths ?? body.autoAttachPaths,
+            maxAutoAttachRetries: body.max_auto_attach_retries ?? body.maxAutoAttachRetries,
+            prompt,
             timeoutSec: body.timeout_sec ?? body.timeoutSec,
             source: "workbench",
           };
@@ -1743,7 +1844,7 @@ export function createWebServer({
                     : requestedMode === "search"
                       ? "search"
                       : "standard";
-            } else if (p === "chatgpt") {
+            } else if (p === "chatgpt" || p === "claude") {
               modeForP =
                 requestedMode === "deep_research"
                   ? "deep_research"
@@ -1758,17 +1859,19 @@ export function createWebServer({
               {
                 ...commonExtra,
                 provider: p,
-                model: p === "gemini" ? (body.model || "hydrogen") : undefined,
+                model: p === "gemini" ? (body.model || "hydrogen") : p === "claude" ? body.model : undefined,
                 thinking:
                   p === "gemini"
                     ? body.thinking
                     : p === "deepseek"
                       ? (body.deepseek_thinking ?? (body.thinking ? "on" : undefined))
-                      : undefined,
+                      : p === "claude"
+                        ? body.thinking
+                        : undefined,
                 localBridge: p === "gemini" ? (body.local_bridge ?? body.localBridge) : undefined,
                 mode: modeForP,
               },
-              { stateDir: resolvedStateDir, enforceAllowedRoots: true, extraDirs, maxFileBytes: maxUploadBytes }
+              { stateDir: resolvedStateDir, enforceAllowedRoots: true, extraDirs, maxFileBytes: maxUploadBytes, prompt }
             );
             specs.push(spec);
           }
@@ -1855,6 +1958,7 @@ export function createWebServer({
           gemini: perProvider.gemini || null,
           chatgpt: perProvider.chatgpt || null,
           deepseek: perProvider.deepseek || null,
+          claude: perProvider.claude || null,
           results: perProvider,
         });
         return;
@@ -1968,6 +2072,11 @@ export function createWebServer({
               : [];
           const rawGeminiTool = body.gemini_tool ?? body.geminiTool ?? null;
           const rawProvider = String(body.provider || "gemini").trim().toLowerCase();
+          const rawDirs = Array.isArray(body.dirs)
+            ? body.dirs
+            : typeof body.dirs === "string" && body.dirs.trim()
+              ? body.dirs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean)
+              : [];
 
           spec = normalizeRunSpec(
             {
@@ -1986,6 +2095,10 @@ export function createWebServer({
               geminiApps: rawGeminiApps,
               provider: rawProvider,
               files: combinedPaths,
+              dirs: rawDirs,
+              autoAttachPaths: body.auto_attach_paths ?? body.autoAttachPaths,
+              maxAutoAttachRetries: body.max_auto_attach_retries ?? body.maxAutoAttachRetries,
+              prompt,
               source: "workbench",
             },
             {
@@ -1993,6 +2106,7 @@ export function createWebServer({
               enforceAllowedRoots: true,
               extraDirs,
               maxFileBytes: maxUploadBytes,
+              prompt,
             }
           );
         } catch (err) {
@@ -2057,6 +2171,18 @@ export function createWebServer({
         appendToolsCliArgs(args, spec, body);
         for (const fp of spec.filePaths) {
           args.push("--file", fp);
+        }
+        for (const dp of spec.dirs || []) {
+          args.push("--dir", dp);
+        }
+        for (const ed of extraDirs || []) {
+          args.push("--allow-dir", ed);
+        }
+        if (spec.autoAttachPaths) {
+          args.push("--auto-attach-paths", spec.autoAttachPaths);
+        }
+        if (Number.isInteger(spec.maxAutoAttachRetries)) {
+          args.push("--max-auto-attach-retries", String(spec.maxAutoAttachRetries));
         }
         const rawTimeout = Number(body.timeout_sec ?? body.timeoutSec);
         if (Number.isFinite(rawTimeout) && rawTimeout > 0) {

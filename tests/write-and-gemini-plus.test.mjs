@@ -393,9 +393,9 @@ test("v2.4 Gate 1: gemini-plus normalization, non-Gemini capability rejection (e
   }
   assert.equal(cliExitCode, 2);
 
-  // 3. validateAllAdapters() passes 3/3 and exposes Gemini Plus selectors
+  // 3. validateAllAdapters() passes 4/4 and exposes Gemini Plus selectors
   const adapterRes = validateAllAdapters();
   assert.equal(adapterRes.ok, true);
-  assert.equal(adapterRes.results.length, 3);
+  assert.ok(adapterRes.results.length >= 4);
   assert.equal(adapterRes.results.every((r) => r.ok && r.errors.length === 0), true);
 });

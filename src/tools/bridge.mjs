@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { ToolSandboxError, assertReadableWorkspaceFile } from "./sandbox.mjs";
+import { ToolSandboxError, assertReadableWorkspaceFile, isDeniedCredentialPath } from "./sandbox.mjs";
 import { redactSecrets } from "./redactor.mjs";
 import { validateToolArgs } from "./schema.mjs";
 
@@ -134,7 +134,7 @@ export function execBridgeCommand({
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
         cwd: cwd || os.tmpdir(),
-        timeout: Math.max(1000, Math.min(60_000, Number(timeoutMs) || 15_000)),
+        timeout: Math.max(1000, Math.min(600_000, Number(timeoutMs) || 15_000)),
         maxBuffer: Math.max(4096, Math.min(1024 * 1024, Number(maxBuffer) || 262_144)),
         encoding: "utf8",
         env: buildScrubbedChildEnv(envAllowlist, baseEnv),
@@ -190,7 +190,7 @@ export function loadBridgeConfig({ toolConfigPath = null, homeDir = os.homedir()
         `Explicit --tool-config file not found: ${resolvedPath}`
       );
     }
-    return { configPath: null, entries: [] };
+    return { configPath: null, entries: [], verifyPresets: {} };
   }
 
   let parsed;
@@ -223,6 +223,15 @@ export function loadBridgeConfig({ toolConfigPath = null, homeDir = os.homedir()
         ? { ...item.schema, additionalProperties: false }
         : { additionalProperties: false, properties: {} };
 
+    const rawTimeout = Number(item.timeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(600_000, Math.max(1000, Math.floor(rawTimeout)))
+        : 15_000;
+    const outputFiles = Array.isArray(item.outputFiles)
+      ? item.outputFiles.map(String).map((s) => s.trim()).filter(Boolean)
+      : [];
+
     entries.push({
       name,
       description: String(item.description || `Bridged local CLI tool (${name})`),
@@ -231,11 +240,21 @@ export function loadBridgeConfig({ toolConfigPath = null, homeDir = os.homedir()
       schema: rawSchema,
       risk,
       envAllowlist: Array.isArray(item.envAllowlist) ? item.envAllowlist.map(String) : [],
-      timeoutMs: Number(item.timeoutMs) > 0 ? Number(item.timeoutMs) : 15_000,
+      timeoutMs,
+      outputFiles,
     });
   }
 
-  return { configPath: resolvedPath, entries };
+  const verifyPresets =
+    parsed &&
+    !Array.isArray(parsed) &&
+    parsed.verifyPresets &&
+    typeof parsed.verifyPresets === "object" &&
+    !Array.isArray(parsed.verifyPresets)
+      ? parsed.verifyPresets
+      : {};
+
+  return { configPath: resolvedPath, entries, verifyPresets };
 }
 
 function interpolateArgv(argsTemplate, validatedArgs) {
@@ -375,7 +394,7 @@ export function createBridgeTools({
           throw new ToolSandboxError("INVALID_TOOL_ARGS", checked.errors.join("; "));
         }
         const argv = interpolateArgv(entry.argsTemplate, checked.value);
-        return execBridgeCommand({
+        const res = await execBridgeCommand({
           bin: resolvedBin,
           argv,
           cwd: wsRoot || os.tmpdir(),
@@ -383,6 +402,48 @@ export function createBridgeTools({
           envAllowlist: entry.envAllowlist,
           baseEnv: env,
         });
+        if (res.ok && Array.isArray(entry.outputFiles) && entry.outputFiles.length > 0 && wsRoot) {
+          const attachments = [];
+          const seen = new Set();
+          for (const rawRel of entry.outputFiles) {
+            const rel = String(rawRel || "").trim();
+            if (!rel) continue;
+            if (path.isAbsolute(rel)) {
+              throw new ToolSandboxError(
+                "PATH_SANDBOX_BLOCKED",
+                `outputFiles path escapes workspace boundary: ${rel}`
+              );
+            }
+            const lexicalRel = path.relative(path.resolve(wsRoot), path.resolve(wsRoot, rel));
+            if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
+              throw new ToolSandboxError(
+                "PATH_SANDBOX_BLOCKED",
+                `outputFiles path escapes workspace boundary: ${rel}`
+              );
+            }
+            if (isDeniedCredentialPath(path.resolve(wsRoot, rel), rel)) {
+              throw new ToolSandboxError(
+                "CREDENTIAL_PATH_DENIED",
+                `Access denied to credential/secret path in outputFiles: ${rel}`
+              );
+            }
+            try {
+              const { realPath } = assertReadableWorkspaceFile(wsRoot, rel);
+              const st = fs.statSync(realPath);
+              if (st.isFile() && !seen.has(realPath)) {
+                seen.add(realPath);
+                attachments.push(realPath);
+              }
+            } catch (err) {
+              if (err?.code === "PATH_NOT_FOUND") {
+                continue;
+              }
+              throw err;
+            }
+          }
+          res.attachments = attachments;
+        }
+        return res;
       },
     });
   }

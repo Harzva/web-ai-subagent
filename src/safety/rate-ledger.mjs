@@ -13,7 +13,7 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const PENDING_STALE_MS = 15 * 60 * 1000;
 const LEDGER_LOCK_STALE_MS = 10_000;
-const KNOWN_PROVIDERS = ["gemini", "chatgpt"];
+const KNOWN_PROVIDERS = ["gemini", "chatgpt", "deepseek", "claude"];
 
 function makePreconditionError(code, message, details = {}) {
   const err = new Error(message);

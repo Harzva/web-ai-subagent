@@ -19,6 +19,12 @@ import {
   getDefaultAllowedRoots,
   validateSandboxedFilePath,
 } from "./safety/sandbox.mjs";
+import { prepareMountedUploads } from "./folder-mount.mjs";
+import {
+  normalizeAutoAttachPaths,
+  normalizeMaxAutoAttachRetries,
+  detectProactiveAutoAttachments,
+} from "./auto-attach.mjs";
 
 export { MAX_FILE_BYTES, MAX_TOTAL_FILE_BYTES, getDefaultAllowedRoots };
 
@@ -73,6 +79,14 @@ export const PRECONDITION_ERROR_CODES = new Set([
   "STALE_OR_MISMATCHED_NONCE",
   "DUPLICATE_CALL_ID",
   "INVALID_TOOL_ARGS",
+  "INVALID_VERIFY_MAX_ROUNDS",
+  "INVALID_VERIFY_TIMEOUT",
+  "VERIFY_CMD_INVALID",
+  "VERIFY_PRESET_NOT_FOUND",
+  "VERIFY_ARTIFACT_INVALID",
+  "INVALID_VERIFY_PASS_REGEX",
+  "INVALID_AUTO_ATTACH_PATHS",
+  "INVALID_MAX_AUTO_ATTACH_RETRIES",
   ...Object.values(DRIVER_ERROR_CODES),
   ...Object.values(SAFETY_ERROR_CODES),
 ]);
@@ -91,6 +105,7 @@ export const EVENT_TYPES = Object.freeze({
   JOB_CREATED: "JOB_CREATED",
   MODE_VERIFIED: "MODE_VERIFIED",
   BRIDGE_STATUS: "BRIDGE_STATUS",
+  DEVSPACE_ROOT_ENSURED: "DEVSPACE_ROOT_ENSURED",
   MODEL_DETECTED: "MODEL_DETECTED",
   MODEL_VERIFIED: "MODEL_VERIFIED",
   THINKING_VERIFIED: "THINKING_VERIFIED",
@@ -118,6 +133,17 @@ export const EVENT_TYPES = Object.freeze({
   GEMINI_TOOL_VERIFIED: "GEMINI_TOOL_VERIFIED",
   GEMINI_APP_VERIFIED: "GEMINI_APP_VERIFIED",
   WORKSPACE_DIFF_CAPTURED: "WORKSPACE_DIFF_CAPTURED",
+  VERIFY_ROUND_START: "VERIFY_ROUND_START",
+  VERIFY_CMD_EXECUTED: "VERIFY_CMD_EXECUTED",
+  VERIFY_ARTIFACT_ATTACHED: "VERIFY_ARTIFACT_ATTACHED",
+  VERIFY_FEEDBACK_SENT: "VERIFY_FEEDBACK_SENT",
+  VERIFY_LOOP_PASSED: "VERIFY_LOOP_PASSED",
+  VERIFY_LOOP_EXHAUSTED: "VERIFY_LOOP_EXHAUSTED",
+  FOLDER_MOUNTED: "FOLDER_MOUNTED",
+  AUTO_ATTACH_PROACTIVE: "AUTO_ATTACH_PROACTIVE",
+  AUTO_ATTACH_SELF_HEAL_TRIGGERED: "AUTO_ATTACH_SELF_HEAL_TRIGGERED",
+  AUTO_ATTACH_SELF_HEAL_COMPLETED: "AUTO_ATTACH_SELF_HEAL_COMPLETED",
+  AUTO_ATTACH_SELF_HEAL_SKIPPED: "AUTO_ATTACH_SELF_HEAL_SKIPPED",
 });
 
 export const VALID_GEMINI_TOOLS = new Set(["canvas", "image", "video", "music"]);
@@ -214,14 +240,14 @@ export function isCircuitBreakerError(codeOrErr) {
 
 export function normalizeThinkingLevel(raw, provider = "gemini") {
   if (raw === undefined || raw === null || raw === false || raw === "") return null;
-  if (raw === true) return provider === "deepseek" ? "on" : "high";
+  if (raw === true) return provider === "deepseek" || provider === "claude" ? "on" : "high";
   const val = String(raw).trim().toLowerCase();
   if (!val || val === "default" || val === "none") return null;
   if (val === "off" || val === "0" || val === "false" || val === "关闭") {
-    return provider === "deepseek" ? "off" : null;
+    return provider === "deepseek" || provider === "claude" ? "off" : null;
   }
   if (val === "on" || val === "1" || val === "true" || val === "deepthink" || val === "深度思考" || val === "开启") {
-    if (provider === "deepseek") return "on";
+    if (provider === "deepseek" || provider === "claude") return "on";
     if (provider === "gemini") return "high";
     return "on";
   }
@@ -230,20 +256,30 @@ export function normalizeThinkingLevel(raw, provider = "gemini") {
   if (val === "high" || val === "高" || val === "详尽") return "high";
   throw new PreconditionError(
     "INVALID_THINKING",
-    `Invalid --thinking "${raw}". Expected low, medium, high${provider === "deepseek" ? ", on, or off" : ""}.`
+    `Invalid --thinking "${raw}". Expected low, medium, high${provider === "deepseek" || provider === "claude" ? ", on, or off" : ""}.`
   );
 }
 
-export function normalizeLocalBridge(raw, mode) {
+export function normalizeLocalBridge(raw, mode, { provider = "gemini", workspace = null } = {}) {
   if (raw === undefined || raw === null || raw === "") {
-    return mode === "task" ? "auto" : "off";
+    if (provider === "gemini") return mode === "task" ? "auto" : "off";
+    if (provider === "chatgpt") return workspace ? "auto" : "off";
+    return "off";
   }
   const val = String(raw).trim().toLowerCase();
   if (val !== "auto" && val !== "require" && val !== "off") {
     throw new PreconditionError("INVALID_LOCAL_BRIDGE", `Invalid --local-bridge "${raw}". Expected auto, require, or off.`);
   }
-  if (val === "require" && mode !== "task") {
-    throw new PreconditionError("ERR_UNSUPPORTED_CAPABILITY", "--local-bridge require is only supported with --task (Gemini task mode).");
+  if (val === "require") {
+    if (provider === "gemini" && mode !== "task") {
+      throw new PreconditionError("ERR_UNSUPPORTED_CAPABILITY", "--local-bridge require is only supported with --task (Gemini task mode).");
+    }
+    if (provider === "chatgpt" && !workspace) {
+      throw new PreconditionError("ERR_UNSUPPORTED_CAPABILITY", '--local-bridge require for provider "chatgpt" requires --workspace <dir>.');
+    }
+    if (provider !== "gemini" && provider !== "chatgpt") {
+      throw new PreconditionError("ERR_UNSUPPORTED_CAPABILITY", '--local-bridge require is only supported for providers "gemini" and "chatgpt".');
+    }
   }
   return val;
 }
@@ -492,7 +528,7 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
   if (!provider || !VALID_PROVIDERS.has(provider)) {
     throw new PreconditionError(
       "INVALID_PROVIDER",
-      `Invalid or missing provider "${raw.provider || ""}". Expected "gemini", "gemini-plus", "chatgpt", or "deepseek".`
+      `Invalid or missing provider "${raw.provider || ""}". Expected "gemini", "gemini-plus", "chatgpt", "deepseek", or "claude".`
     );
   }
 
@@ -522,17 +558,40 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
   }
 
   const thinking = normalizeThinkingLevel(raw.thinking, provider);
-  if (thinking && provider !== "gemini" && provider !== "deepseek") {
+  if (thinking && provider !== "gemini" && provider !== "deepseek" && provider !== "claude") {
     throw new PreconditionError(
       "ERR_UNSUPPORTED_CAPABILITY",
-      `--thinking is only supported for providers "gemini" and "deepseek" (received "${provider}").`
+      `--thinking is only supported for providers "gemini", "deepseek", and "claude" (received "${provider}").`
     );
   }
 
-  const localBridge = normalizeLocalBridge(raw.localBridge ?? raw["local-bridge"] ?? raw.local_bridge, mode);
-  if (localBridge === "require" && provider !== "gemini") {
-    throw new PreconditionError("ERR_UNSUPPORTED_CAPABILITY", `--local-bridge require is only supported for provider "gemini".`);
-  }
+  // v2.3.0 opt-in whitelisted local skill & tool-call loop options (parsed early so workspace informs localBridge)
+  const tools = normalizeToolsMode(raw.tools);
+  const skillDirs = normalizeStringList(
+    raw.skillDirs ?? raw["skill-dirs"] ?? raw.skill_dirs ?? raw.skill,
+    { resolvePaths: true }
+  );
+  const allowSkills = normalizeStringList(
+    raw.allowSkills ?? raw["allow-skill"] ?? raw.allow_skill ?? raw.allowSkill,
+    { resolvePaths: false }
+  );
+  const rawToolConfig = raw.toolConfig ?? raw["tool-config"] ?? raw.tool_config ?? null;
+  const toolConfig =
+    typeof rawToolConfig === "string" && rawToolConfig.trim()
+      ? path.resolve(rawToolConfig.trim())
+      : null;
+  const workspace = normalizeWorkspaceRoot(raw.workspace ?? null, {
+    required: toolsModeRequiresWorkspace(tools, { allowSkills, toolConfig }),
+  });
+  const maxToolHops = normalizeMaxToolHops(
+    raw.maxToolHops ?? raw["max-tool-hops"] ?? raw.max_tool_hops
+  );
+
+  const localBridge = normalizeLocalBridge(
+    raw.localBridge ?? raw["local-bridge"] ?? raw.local_bridge,
+    mode,
+    { provider, workspace }
+  );
 
   const source = raw.source === "workbench" ? "workbench" : "cli";
   const onApproval = normalizeOnApproval(raw.onApproval ?? raw["on-approval"] ?? raw.on_approval, {
@@ -586,33 +645,6 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
     );
   }
 
-  const rawFiles = Array.isArray(raw.files)
-    ? raw.files
-    : typeof raw.files === "string" && raw.files.trim()
-      ? [raw.files.trim()]
-      : [];
-
-  const validatedFiles = [];
-  let totalBytes = 0;
-  for (const f of rawFiles) {
-    const info = validateLocalFilePath(f, {
-      stateDir: opts.stateDir,
-      enforceAllowedRoots: Boolean(opts.enforceAllowedRoots),
-      allowedRoots: opts.allowedRoots,
-      extraDirs: opts.extraDirs,
-      allowHidden: Boolean(opts.allowHidden),
-      maxFileBytes: opts.maxFileBytes,
-    });
-    totalBytes += info.size;
-    if (totalBytes > MAX_TOTAL_FILE_BYTES) {
-      throw new PreconditionError(
-        "ERR_FILE_INVALID",
-        `Total attached files size exceeds ${MAX_TOTAL_FILE_BYTES} bytes (${totalBytes} bytes).`
-      );
-    }
-    validatedFiles.push(info);
-  }
-
   // Session resume / auto-routing & artifact download options
   const rawSession = raw.session ?? raw.sessionId ?? raw.session_id ?? null;
   const session = typeof rawSession === "string" && rawSession.trim() ? rawSession.trim() : null;
@@ -635,27 +667,85 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
       ? false
       : true;
 
-  // v2.3.0 opt-in whitelisted local skill & tool-call loop options
-  const tools = normalizeToolsMode(raw.tools);
-  const skillDirs = normalizeStringList(
-    raw.skillDirs ?? raw["skill-dirs"] ?? raw.skill_dirs ?? raw.skill,
-    { resolvePaths: true }
+  // v2.6.0 Unified file & folder mounting (--dir / --folder / --file <dir>) + proactive auto-attach
+  const toPathArray = (val) =>
+    Array.isArray(val)
+      ? val.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+      : typeof val === "string" && val.trim()
+        ? [val.trim()]
+        : [];
+  const rawFiles = toPathArray(raw.files);
+  const rawDirs = [
+    ...toPathArray(raw.dirs),
+    ...toPathArray(raw.dir),
+    ...toPathArray(raw.folders),
+    ...toPathArray(raw.folder),
+  ];
+  const explicitAllowDirs = [
+    ...toPathArray(raw.allowDirs ?? raw["allow-dir"] ?? raw.allow_dirs ?? raw.allow_dir),
+    ...toPathArray(opts.extraDirs),
+  ];
+  const explicitWhitelistDirs = Array.from(
+    new Set([...explicitAllowDirs, ...(workspace ? [workspace] : [])])
   );
-  const allowSkills = normalizeStringList(
-    raw.allowSkills ?? raw["allow-skill"] ?? raw.allow_skill ?? raw.allowSkill,
-    { resolvePaths: false }
+
+  const autoAttachPaths = normalizeAutoAttachPaths(
+    raw.autoAttachPaths ?? raw["auto-attach-paths"] ?? raw.auto_attach_paths
   );
-  const rawToolConfig = raw.toolConfig ?? raw["tool-config"] ?? raw.tool_config ?? null;
-  const toolConfig =
-    typeof rawToolConfig === "string" && rawToolConfig.trim()
-      ? path.resolve(rawToolConfig.trim())
-      : null;
-  const workspace = normalizeWorkspaceRoot(raw.workspace ?? null, {
-    required: toolsModeRequiresWorkspace(tools, { allowSkills, toolConfig }),
+  const maxAutoAttachRetries = normalizeMaxAutoAttachRetries(
+    raw.maxAutoAttachRetries ?? raw["max-auto-attach-retries"] ?? raw.max_auto_attach_retries
+  );
+
+  const promptForAutoAttach =
+    typeof raw.prompt === "string"
+      ? raw.prompt
+      : typeof opts.prompt === "string"
+        ? opts.prompt
+        : "";
+  const proactiveRes = detectProactiveAutoAttachments({
+    prompt: promptForAutoAttach,
+    autoAttachMode: autoAttachPaths,
+    whitelistDirs: explicitWhitelistDirs,
+    existingFiles: rawFiles,
+    existingDirs: rawDirs,
+    stateDir: opts.stateDir,
   });
-  const maxToolHops = normalizeMaxToolHops(
-    raw.maxToolHops ?? raw["max-tool-hops"] ?? raw.max_tool_hops
-  );
+
+  const combinedFiles = [...rawFiles, ...proactiveRes.files];
+  const combinedDirs = [...rawDirs, ...proactiveRes.dirs];
+
+  const mounted = prepareMountedUploads({
+    files: combinedFiles,
+    dirs: combinedDirs,
+    provider,
+    mode,
+    localBridge,
+    stateDir: opts.stateDir,
+    enforceAllowedRoots: Boolean(opts.enforceAllowedRoots),
+    allowedRoots: opts.allowedRoots,
+    extraDirs: explicitWhitelistDirs,
+    allowHidden: Boolean(opts.allowHidden),
+    maxFileBytes: opts.maxFileBytes,
+    maxFiles: opts.maxFolderFiles,
+    maxTotalBytes: opts.maxFolderBytes,
+  });
+  const validatedFiles = mounted.directFiles;
+
+  const autoAttachMeta = {
+    mode: autoAttachPaths,
+    max_retries: maxAutoAttachRetries,
+    proactive_count: proactiveRes.matched.length,
+    reactive_attempts: 0,
+    reactive_count: 0,
+    healed: false,
+    attached_items: proactiveRes.matched.map((m) => ({
+      path: m.path,
+      name: path.basename(m.path),
+      kind: m.kind,
+      stage: "proactive",
+    })),
+    rejected_count: proactiveRes.rejected.length,
+  };
 
   // v2.4.0 Gemini Plus options (--provider gemini-plus, --gemini-tool, --gemini-app)
   const geminiTool = normalizeGeminiTool(
@@ -705,7 +795,13 @@ export function normalizeRunSpec(raw = {}, opts = {}) {
     geminiTool,
     geminiApps,
     files: validatedFiles,
-    filePaths: validatedFiles.map((f) => f.path),
+    filePaths: mounted.filePaths,
+    dirs: mounted.dirPaths,
+    mountedDirs: mounted.mountedDirs,
+    allowDirs: explicitAllowDirs,
+    autoAttachPaths,
+    maxAutoAttachRetries,
+    autoAttach: autoAttachMeta,
     timeoutSec,
     profile,
     source,

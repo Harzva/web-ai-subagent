@@ -1,7 +1,7 @@
 {
   "name": "web-ai-subagent",
-  "version": "2.4.0",
-  "description": "Use your logged-in Gemini (incl. Gemini Plus @app/@skill/Canvas/Image), ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents (Ego Lite default + Chrome/Edge CDP, bidirectional whitelisted local read/write tool bridge with Unified Diff approval & Git audit, session resume/auto-routing, artifact downloads, Safe/Turbo guardrails, DevSpace telemetry & USD savings).",
+  "version": "2.6.0",
+  "description": "Use your logged-in Claude, Gemini (incl. Gemini Plus @app/@skill/Canvas/Image), ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents (Ego Lite default + Chrome/Edge CDP, unified file & filtered folder mounting, proactive & reactive read-failure auto-attach self-healing loop, bidirectional whitelisted local read/write tool bridge with Unified Diff approval & Git audit, session resume/auto-routing, artifact downloads, Safe/Turbo guardrails, DevSpace telemetry & USD savings).",
   "type": "module",
   "license": "MIT",
   "author": "Harzva",
@@ -34,7 +34,10 @@
     "./artifacts": "./src/artifacts/index.mjs",
     "./adapters": "./src/adapters/index.mjs",
     "./adapters/contract": "./src/adapters/contract.mjs",
-    "./tools": "./src/tools/index.mjs"
+    "./tools": "./src/tools/index.mjs",
+    "./verify-loop": "./src/verify-loop.mjs",
+    "./folder-mount": "./src/folder-mount.mjs",
+    "./auto-attach": "./src/auto-attach.mjs"
   },
   "bin": {
     "web-ai-subagent": "./bin/cli.mjs",
@@ -68,6 +71,7 @@
     "gemini",
     "chatgpt",
     "deepseek",
+    "claude",
     "browser-automation",
     "cdp",
     "ego-lite",

@@ -44,6 +44,7 @@ import {
   resolveTargetSession,
   upsertSessionFromJob,
 } from "./sessions/index.mjs";
+import { ensureDevspaceWorkspaceRoot } from "./devspace-roots.mjs";
 import {
   ensureSafeDownloadPath,
   listJobDownloads,
@@ -118,6 +119,7 @@ export async function doctorStatus(stateDir, opts = {}) {
     gemini: getCircuitBreaker(stateDir, "gemini"),
     chatgpt: getCircuitBreaker(stateDir, "chatgpt"),
     deepseek: getCircuitBreaker(stateDir, "deepseek"),
+    claude: getCircuitBreaker(stateDir, "claude"),
   };
   const safety = getSafetyStatusSnapshot(stateDir);
   const drivers = await probeAvailableDrivers({
@@ -333,7 +335,9 @@ export function focusRun(stateDir, jobId, opts = {}) {
       ? "ChatGPT"
       : state.provider === "deepseek"
         ? "DeepSeek"
-        : "Google Gemini";
+        : state.provider === "claude"
+          ? "Claude"
+          : "Google Gemini";
   const spaceName = `web-ai-research-${jobId}`;
   const reason = state.needs_human_reason || state.phase || state.status || "attention_required";
   const title = opts.title || `${providerName} 等待确认 (${reason})`;
@@ -377,6 +381,10 @@ const {
   requestedModel,
   thinking = null,
   files = [],
+  mountedDirs = [],
+  workspace = null,
+  devspaceAutoBind = false,
+  devspaceRootStatus = null,
   localBridge = "off",
   onApproval = "abort",
   allowDegraded = false,
@@ -1057,12 +1065,21 @@ async function activateGeminiTaskMode() {
 
   let placeholder = await readComposerPlaceholder();
   const alreadyPressed = Boolean(taskBtn.found && taskBtn.ariaPressed === "true");
-  if (alreadyPressed || taskPlaceholderRx.test(placeholder)) {
+  const isIslandTaskThread = await page.evaluate(() => {
+    const island = document.querySelector("declared-route-island-page");
+    if (!island) return false;
+    const hasSegmented = document.querySelectorAll("button.gem-segmented-button-action").length > 0;
+    const hasPromptInput = Boolean(document.querySelector('[data-test-id="prompt-input"][role="textbox"], [role="textbox"][data-lexical-editor="true"]'));
+    const hasIslandSignals = Boolean(document.querySelector('section[data-test-id="model-response"], [data-testid="device-chip-close"]'));
+    return !hasSegmented && hasPromptInput && hasIslandSignals;
+  }).catch(() => false);
+  if (alreadyPressed || taskPlaceholderRx.test(placeholder) || isIslandTaskThread) {
     appendEvent("MODE_VERIFIED", {
       mode: "task",
       provider: "gemini",
       already_active: true,
       aria_pressed: alreadyPressed,
+      island_task_thread: isIslandTaskThread,
       placeholder: placeholder.slice(0, 120),
     });
     updatePhase("submitting", "mode_verified", { mode: "task" });
@@ -1202,6 +1219,15 @@ async function detectAndVerifyLocalBridge() {
         const aria = (el.getAttribute("aria-label") || "").trim();
         const testId = (el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
         const hay = (text + " " + aria).trim();
+        if (testId === "device-chip-close" || testId.includes("device-chip")) {
+          const parentText = (el.parentElement?.innerText || "").replace(/close/gi, "").replace(/\\s+/g, " ").trim();
+          return {
+            status: "connected",
+            device: (parentText || "Local Companion").slice(0, 120),
+            signal: (parentText + " " + aria).trim().slice(0, 120),
+            matchedId: c.id,
+          };
+        }
         if (!hay || excludeRx.test(hay)) continue;
         const explicitTestId = testId.includes("companion") || testId.includes("device") || testId.includes("local-bridge");
         if (connectedTextRx.test(hay) || (explicitTestId && !downloadRx.test(hay))) {
@@ -1857,7 +1883,7 @@ async function inspectUploadState(expectedFileNames) {
       try { nodes = Array.from(document.querySelectorAll(c.css)); } catch { continue; }
       for (const el of nodes) {
         if (!isVis(el)) continue;
-        if (el.closest("model-response, [data-message-author-role='assistant']")) continue;
+        if (el.closest('model-response, section[data-test-id="model-response"], [data-message-author-role="assistant"]')) continue;
         if (!rawChips.includes(el)) rawChips.push(el);
       }
     }
@@ -1965,8 +1991,9 @@ async function attachFilesViaChooser(pathsToAttach) {
   return "waitForFileChooser";
 }
 
-async function uploadAttachedFiles() {
-  const fileList = Array.isArray(files) ? files.filter((p) => typeof p === "string" && p.trim()) : [];
+async function uploadAttachedFiles(overrideFiles = null) {
+  const sourceFiles = Array.isArray(overrideFiles) ? overrideFiles : files;
+  const fileList = Array.isArray(sourceFiles) ? sourceFiles.filter((p) => typeof p === "string" && p.trim()) : [];
   if (fileList.length === 0) return;
 
   const fileNames = fileList.map((f) => path.basename(f));
@@ -2232,6 +2259,16 @@ async function activateRequestedMode() {
     return;
   }
 
+  if (provider === "claude" && mode === "search") {
+    appendEvent("MODE_VERIFIED", {
+      mode,
+      provider,
+      via: "claude_search_fallback",
+      note: "Claude web search enabled or using native search fallback",
+    });
+    return;
+  }
+
   throw makeRuntimeError("MODE_ACTIVATION_FAILED", "Unable to verify active badge for provider=" + provider + " mode=" + mode);
 }
 
@@ -2347,7 +2384,7 @@ async function inspectConversationState(baselineTurns) {
         addScope(turnEl.nextElementSibling);
       }
       const article = turnEl.closest("article, .response-container, conversation-container");
-      if (article) addScope(article);
+      if (article && countAssistantTurnsIn(article) <= 1) addScope(article);
       let anc = turnEl.parentElement;
       for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth += 1, anc = anc.parentElement) {
         if (countAssistantTurnsIn(anc) > 1) break;
@@ -2448,7 +2485,7 @@ async function inspectConversationState(baselineTurns) {
         addScope(turnEl.nextElementSibling);
       }
       const article = turnEl.closest("article, .response-container, conversation-container");
-      if (article) addScope(article);
+      if (article && countAssistantTurnsIn(article) <= 1) addScope(article);
       let anc = turnEl.parentElement;
       for (let depth = 0; depth < 4 && anc && anc !== document.body && anc !== document.documentElement; depth += 1, anc = anc.parentElement) {
         if (countAssistantTurnsIn(anc) > 1) break;
@@ -2490,6 +2527,7 @@ async function inspectConversationState(baselineTurns) {
     }
 
     let targetTurnIndex = -1;
+    let targetTurnStatus = "";
     let targetText = "";
     let targetStreamText = "";
     let targetThoughtText = "";
@@ -2515,6 +2553,7 @@ async function inspectConversationState(baselineTurns) {
           copyBtnReady = hasVisibleCopyBtnInTurn(turnPack.nodes[i]);
         }
       }
+      targetTurnStatus = (turnPack.nodes[targetTurnIndex]?.getAttribute("data-turn-status") || "").trim().toLowerCase();
       targetText = bestText;
       const imgNode = turnPack.nodes[targetTurnIndex];
       if (imgNode) {
@@ -2546,6 +2585,12 @@ async function inspectConversationState(baselineTurns) {
         progressState = { found: false, text: "" };
       }
     }
+    const turnStillRunning = Boolean(targetTurnStatus && targetTurnStatus !== "settled");
+    if (turnStillRunning) {
+      actionBarVisible = false;
+      copyBtnReady = false;
+    }
+
     const planBtnState = findAnyVisible(adapter.selectors.planConfirmBtn);
     const taskStepState = findAnyVisible(adapter.selectors.taskStepProgress || []);
     const approvalState = findAnyVisible(adapter.selectors.approvalCard || [], { excludeMarkdown: true, requireEnabled: true });
@@ -2555,11 +2600,14 @@ async function inspectConversationState(baselineTurns) {
     let composerActionReady = Boolean(enabledSendBtn.found);
     if (!composerActionReady && !stopState.found) {
       const micOrSubmit = document.querySelector(
-        'input-area-v2 button[aria-label*="麦克风"]:not([disabled]), input-area-v2 button[aria-label*="Microphone" i]:not([disabled]), input-area-v2 button[aria-label*="语音"]:not([disabled]), input-area-v2 button[aria-label*="Voice" i]:not([disabled]), [data-test-id="send-button-container"] button:not([disabled])'
+        'input-area-v2 button[aria-label*="麦克风"]:not([disabled]), input-area-v2 button[aria-label*="Microphone" i]:not([disabled]), input-area-v2 button[aria-label*="语音"]:not([disabled]), input-area-v2 button[aria-label*="Voice" i]:not([disabled]), button[aria-label="Dictate"]:not([disabled]), [data-test-id="send-button-container"] button:not([disabled])'
       );
       if (micOrSubmit && isVis(micOrSubmit) && !isDisabled(micOrSubmit)) {
         composerActionReady = true;
       }
+    }
+    if (turnStillRunning) {
+      composerActionReady = false;
     }
 
     return {
@@ -2578,8 +2626,8 @@ async function inspectConversationState(baselineTurns) {
       stopVisible: stopState.found,
       progressVisible: progressState.found,
       progressText: progressState.text || "",
-      taskStepLoading: taskStepState.found,
-      taskStepText: taskStepState.text || "",
+      taskStepLoading: taskStepState.found || turnStillRunning,
+      taskStepText: taskStepState.text || (turnStillRunning ? "turn_status:" + targetTurnStatus : ""),
       taskStepId: taskStepState.id || null,
       approvalCardVisible: approvalState.found,
       approvalCardText: approvalState.text || "",
@@ -2654,7 +2702,19 @@ async function extractTargetTurn(baselineTurns) {
     const domMarkdown = contentEl ? domToMarkdown(contentEl) : "";
     const turnInnerText = contentEl ? (contentEl.innerText || "").trim() : "";
 
-    const linkScope = (bestRoot && bestRoot.closest("article, .response-container, deep-research-immersive-panel")) || bestRoot || document.body;
+    const countTurnsInScope = (container) => {
+      if (!container || !(container instanceof Element)) return 0;
+      for (const c of adapter.selectors.turnContainer || []) {
+        try {
+          const matched = Array.from(container.querySelectorAll(c.css)).filter(isVis);
+          if (matched.length > 0) return matched.length;
+        } catch {}
+      }
+      return 0;
+    };
+
+    const rawLinkScope = bestRoot && bestRoot.closest("article, .response-container, deep-research-immersive-panel");
+    const linkScope = (rawLinkScope && countTurnsInScope(rawLinkScope) <= 1) ? rawLinkScope : (bestRoot || document.body);
     const domLinks = [];
     if (linkScope) {
       for (const a of Array.from(linkScope.querySelectorAll('a[href^="http"]'))) {
@@ -2672,17 +2732,6 @@ async function extractTargetTurn(baselineTurns) {
       return false;
     };
 
-    const countTurnsInScope = (container) => {
-      if (!container || !(container instanceof Element)) return 0;
-      for (const c of adapter.selectors.turnContainer || []) {
-        try {
-          const matched = Array.from(container.querySelectorAll(c.css)).filter(isVis);
-          if (matched.length > 0) return matched.length;
-        } catch {}
-      }
-      return 0;
-    };
-
     const copyScopes = [];
     const addCopyScope = (node) => {
       if (node && node instanceof Element && node !== document.body && node !== document.documentElement && !copyScopes.includes(node)) {
@@ -2696,7 +2745,7 @@ async function extractTargetTurn(baselineTurns) {
       addCopyScope(anchorTurn.nextElementSibling);
     }
     const parentArticle = anchorTurn?.closest("article, .response-container, conversation-container, deep-research-immersive-panel");
-    addCopyScope(parentArticle);
+    if (parentArticle && countTurnsInScope(parentArticle) <= 1) addCopyScope(parentArticle);
     let copyAnc = anchorTurn?.parentElement || null;
     for (let depth = 0; depth < 4 && copyAnc && copyAnc !== document.body && copyAnc !== document.documentElement; depth += 1, copyAnc = copyAnc.parentElement) {
       if (countTurnsInScope(copyAnc) > 1) break;
@@ -3116,7 +3165,7 @@ try {
 
   // If resuming an existing conversation, let prior turns hydrate and verify we were not redirected to a blank chat
   if (resumedSession && resumedSession.conversation_url) {
-    const hydrateUntil = Math.min(deadlineMs, Date.now() + 3000);
+    const hydrateUntil = Math.min(deadlineMs, Date.now() + 8000);
     let hydratedSnap = await inspectConversationState(0);
     while (Date.now() < hydrateUntil && hydratedSnap.turnCount === 0) {
       await page.waitForTimeout(350);
@@ -3202,6 +3251,18 @@ try {
     if (provider === "gemini" && thinking) {
       updatePhase("submitting", "selecting_thinking");
       await selectRequestedThinking(thinking, activeModelLabel);
+    } else if (provider === "claude" && thinking) {
+      updatePhase("submitting", "selecting_thinking");
+      const wantOn = thinking !== "off";
+      const thRes = await setDeepSeekToggle("thinkingToggle", adapter.selectors.thinkingToggle || [], wantOn);
+      observedThinkingActive = thRes.found ? (thRes.active ? "on" : "off") : null;
+      if (thRes.found) {
+        appendEvent("THINKING_VERIFIED", {
+          provider: "claude",
+          thinking: observedThinkingActive,
+          aria_pressed: thRes.active,
+        });
+      }
     }
   }
 
@@ -3211,9 +3272,30 @@ try {
     await activateRequestedMode();
   }
 
-  // === STEP 4: Silent multi-file upload (Gemini & ChatGPT) + UPLOAD_READY barrier ===
-  if (Array.isArray(files) && files.length > 0) {
-    await uploadAttachedFiles();
+  // === STEP 4: Silent multi-file & mounted folder upload (Gemini / ChatGPT / Claude / DeepSeek) ===
+  let effectiveUploadFiles = Array.isArray(files) ? [...files] : [];
+  if (Array.isArray(mountedDirs) && mountedDirs.length > 0) {
+    const preferBridgeNative = provider === "gemini" && mode === "task" && observedBridgeStatus === "connected";
+    for (const md of mountedDirs) {
+      appendEvent("FOLDER_MOUNTED", {
+        provider,
+        source_dir: md.source_dir || null,
+        name: md.name || null,
+        strategy: preferBridgeNative && md.native_folder_path ? "gemini_native_local_bridge" : (md.strategy || "filtered_bundle"),
+        delivery_mode: preferBridgeNative && md.native_folder_path ? "native_local_bridge" : "web_upload",
+        included_count: md.included_count || 0,
+        skipped_count: md.skipped_count || 0,
+        redactions_count: md.redactions_count || 0,
+        staged_count: Array.isArray(md.staged_files) ? md.staged_files.length : 0,
+      });
+      if (preferBridgeNative && md.native_folder_path && Array.isArray(md.staged_files)) {
+        const dropSet = new Set(md.staged_files.filter((p) => p !== md.tree_path));
+        effectiveUploadFiles = effectiveUploadFiles.filter((p) => !dropSet.has(p));
+      }
+    }
+  }
+  if (effectiveUploadFiles.length > 0) {
+    await uploadAttachedFiles(effectiveUploadFiles);
   }
 
   // === STEP 4b: Gemini Plus Tool (+ menu: Canvas / image / video / music) & @App Mentions ===
@@ -3365,6 +3447,63 @@ try {
     return selectedAny;
   }
 
+  let chatgptDevspacePillAttached = false;
+
+  async function activateChatGptDevSpaceApp() {
+    if (provider !== "chatgpt" || !devspaceAutoBind || resumedSession) return false;
+    composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
+    if (!composer.found) return false;
+    await clearComposerDraftIfNeeded(composer);
+    await clickResolved(composer, "focus composer for @DevSpace");
+    await page.waitForTimeout(180);
+    await page.keyboard.insertText("@DevSpace");
+    await page.waitForTimeout(650);
+    const optCandidates = adapter.selectors.devspaceAtOption || [
+      {
+        id: "chatgpt.devspace.at_option",
+        tier: 1,
+        css: '[role="option"], [role="menuitem"], [role="listbox"] button, [data-radix-popper-content-wrapper] [role="option"], [data-radix-popper-content-wrapper] button',
+        textRegex: "\\\\bdevspace\\\\b",
+      },
+    ];
+    const opt = await resolveElement("devspaceAtOption", optCandidates, { scrollIntoView: true });
+    let attached = false;
+    if (opt.found) {
+      await clickResolved(opt, "select @DevSpace");
+      await page.waitForTimeout(350);
+      attached = true;
+    } else {
+      const domRes = await domClickFirst(optCandidates);
+      if (domRes.clicked) {
+        await page.waitForTimeout(350);
+        attached = true;
+      }
+    }
+    if (attached) {
+      appendEvent("BRIDGE_STATUS", {
+        status: "devspace_pill_attached",
+        device: "ChatGPT DevSpace",
+        workspace,
+        devspace_root_status: devspaceRootStatus,
+      });
+      updatePhase("submitting", "devspace_pill_attached", {
+        local_bridge_status: "devspace_pill_attached",
+        local_bridge_device: "ChatGPT DevSpace",
+      });
+      return true;
+    }
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(150);
+    await clearComposerDraftIfNeeded(composer);
+    appendEvent("BRIDGE_STATUS", {
+      status: "devspace_prompt_fallback",
+      device: "ChatGPT DevSpace",
+      workspace,
+      devspace_root_status: devspaceRootStatus,
+    });
+    return false;
+  }
+
   if (provider === "gemini" && geminiTool) {
     updatePhase("submitting", "activating_gemini_tool");
     await activateGeminiPlusTool(geminiTool);
@@ -3372,6 +3511,10 @@ try {
   if (provider === "gemini" && Array.isArray(geminiApps) && geminiApps.length > 0) {
     updatePhase("submitting", "activating_gemini_apps");
     geminiAppsInjectedInComposer = await activateGeminiAtApps(geminiApps);
+  }
+  if (provider === "chatgpt" && devspaceAutoBind && !resumedSession) {
+    updatePhase("submitting", "binding_devspace");
+    chatgptDevspacePillAttached = await activateChatGptDevSpaceApp();
   }
 
   // Re-resolve composer after mode/model/upload/gemini-plus setup (layout may shift)
@@ -3402,11 +3545,17 @@ try {
     const isFollowUpHop = Boolean(turnOpts.isFollowUpHop);
     const prevLastTurnDigest = String(turnOpts.prevLastTurnDigest || "");
     const hopLabel = Number.isInteger(turnOpts.hopIndex) ? turnOpts.hopIndex : 0;
+    const turnAttachments = Array.isArray(turnOpts.attachments)
+      ? turnOpts.attachments.filter((p) => typeof p === "string" && p.trim())
+      : [];
 
     if (isFollowUpHop) {
       composer = await resolveElement("composer", adapter.selectors.composer, { scrollIntoView: true });
       if (!composer.found) {
         throw makeRuntimeError("COMPOSER_NOT_FOUND", "Composer not found before follow-up tool hop " + hopLabel);
+      }
+      if (turnAttachments.length > 0) {
+        await uploadAttachedFiles(turnAttachments);
       }
     }
 
@@ -3423,13 +3572,21 @@ try {
 
     // === STEP 5: Insert prompt & verified submit ===
     updatePhase("submitting", isFollowUpHop ? "entering_tool_hop_prompt" : "entering_prompt");
-    const keepAtPrefix = !isFollowUpHop && geminiAppsInjectedInComposer;
+    const keepAtPrefix = !isFollowUpHop && (geminiAppsInjectedInComposer || chatgptDevspacePillAttached);
     if (!keepAtPrefix) {
       await clearComposerDraftIfNeeded(composer);
     }
+    let effectivePrompt = turnPrompt;
+    if (!isFollowUpHop && provider === "chatgpt" && devspaceAutoBind && workspace && !String(turnPrompt || "").includes(workspace)) {
+      effectivePrompt = chatgptDevspacePillAttached
+        ? workspace + "\\n\\n请先通过 DevSpace 连接并读取上述本地工作区，再完成以下任务：\\n" + turnPrompt
+        : "请使用 DevSpace 打开并连接本地工作区 " + workspace + "，读取真实文件后完成以下任务：\\n\\n" + turnPrompt;
+    } else if (!isFollowUpHop && provider === "gemini" && mode === "task" && workspace && !String(turnPrompt || "").includes(workspace)) {
+      effectivePrompt = "[本地工作区: " + workspace + "]\\n请通过本地桥访问上述本地项目目录完成以下任务：\\n\\n" + turnPrompt;
+    }
     await clickResolved(composer, "focus composer");
     await page.waitForTimeout(200);
-    await page.keyboard.insertText(keepAtPrefix ? " " + turnPrompt : turnPrompt);
+    await page.keyboard.insertText(keepAtPrefix ? " " + effectivePrompt : effectivePrompt);
     await page.waitForTimeout(800);
 
     const preSubmitUrl = await page.url().catch(() => "");
@@ -3453,7 +3610,8 @@ try {
     let confirmed = false;
 
     // Wait for enabled sendBtn before Attempt 1 (ChatGPT/Gemini may finish background file upload for 3-5s after chip appears)
-    const sendReadyWaitMs = !isFollowUpHop && Array.isArray(files) && files.length > 0 ? 15_000 : 3_000;
+    const hasTurnFiles = (!isFollowUpHop && Array.isArray(files) && files.length > 0) || turnAttachments.length > 0;
+    const sendReadyWaitMs = hasTurnFiles ? 15_000 : 3_000;
     const sendReadyDeadline = Math.min(hardDeadlineMs, Date.now() + sendReadyWaitMs);
     let sendBtn = { found: false };
     while (Date.now() < sendReadyDeadline) {
@@ -3485,7 +3643,7 @@ try {
     }
 
     // Gemini Model-Picker Rehydrate Recovery (first turn only, when safe without losing uploaded files or task state)
-    if (!confirmed && !isFollowUpHop && provider === "gemini" && (!Array.isArray(files) || files.length === 0)) {
+    if (!confirmed && !isFollowUpHop && !resumedSession && provider === "gemini" && (!Array.isArray(files) || files.length === 0)) {
       const desiredModel = requestedModel || activeModelLabel || "neon";
       const tempModel = /auto|自动/i.test(String(desiredModel)) ? "hydrogen" : "auto";
       appendEvent("GEMINI_SUBMIT_RECOVERY_START", {
@@ -3601,7 +3759,7 @@ try {
       confirmed: true,
       model_active: activeModelLabel,
       thinking_active: observedThinkingActive,
-      file_count: !isFollowUpHop && Array.isArray(files) ? files.length : 0,
+      file_count: !isFollowUpHop ? (Array.isArray(files) ? files.length : 0) : turnAttachments.length,
       hop: hopLabel,
     });
     if (typeof turnOpts.onSubmitted === "function") {
@@ -4081,6 +4239,7 @@ try {
     });
 
     let currentTurnPrompt = prompt;
+    let currentTurnAttachments = [];
     let turnIndex = 0;
     let lastSendMs = 0;
     let prevLastTurnDigest = "";
@@ -4146,6 +4305,7 @@ try {
           isFollowUpHop: turnIndex > 0,
           hopIndex: turnIndex,
           prevLastTurnDigest,
+          attachments: currentTurnAttachments,
           onSubmitted: () => {
             lastSendMs = Date.now();
             if (intraHopSlot) {
@@ -4184,6 +4344,7 @@ try {
               isFollowUpHop: true,
               hopIndex: turnIndex,
               prevLastTurnDigest,
+              attachments: currentTurnAttachments,
               onSubmitted: () => {
                 lastSendMs = Date.now();
                 if (intraHopSlot) {
@@ -4204,6 +4365,7 @@ try {
         }
       }
 
+      currentTurnAttachments = [];
       baselineTurns = turnRes.baselineTurns;
       extracted = turnRes.extracted;
       lastSnap = turnRes.lastSnap;
@@ -4260,6 +4422,7 @@ try {
 
       if (evalRes.action === "continue_hop" || evalRes.action === "repair_hop") {
         currentTurnPrompt = evalRes.prompt;
+        currentTurnAttachments = Array.isArray(evalRes.attachments) ? evalRes.attachments : [];
         turnIndex += 1;
         updatePhase("running", "tool_hop_" + turnIndex, {
           hop_count: loopState.hopCount,
@@ -4544,7 +4707,12 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
   const files = Array.isArray(state.files)
     ? state.files.map((f) => (typeof f === "string" ? f : f?.path)).filter(Boolean)
     : [];
-  const localBridge = state.local_bridge ?? state.localBridge ?? (mode === "task" ? "auto" : "off");
+  const dirs = Array.isArray(state.dirs) ? state.dirs.filter(Boolean) : [];
+  const mountedDirs = Array.isArray(state.mounted_dirs) ? state.mounted_dirs : [];
+  const autoAttachPaths = state.auto_attach_paths || "auto";
+  const maxAutoAttachRetries = Number.isInteger(state.max_auto_attach_retries) ? state.max_auto_attach_retries : 1;
+  const existingAutoAttach = state.auto_attach || null;
+  const localBridge = state.local_bridge ?? state.localBridge ?? (mode === "task" || (provider === "chatgpt" && Boolean(state.workspace)) ? "auto" : "off");
   const source = state.source === "workbench" ? "workbench" : "cli";
   const onApproval = state.on_approval ?? state.onApproval ?? (source === "workbench" ? "park" : "abort");
   const allowDegraded = Boolean(state.allow_degraded ?? state.allowDegraded ?? false);
@@ -4553,7 +4721,11 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
   const allowHeadless = Boolean(state.headless ?? state.allow_headless ?? state.allowHeadless ?? false);
   const requestedSafety = state.safety ?? state.safety_mode ?? null;
   const acceptRisk = Boolean(state.accept_risk ?? state.acceptRisk ?? false);
-  const requestedSession = state.session ?? state.session_id ?? null;
+  const requestedSession =
+    state.session_ref ??
+    (typeof state.session === "string" ? state.session : state.session?.session_id) ??
+    state.session_id ??
+    null;
   const continueLast = Boolean(state.continue_last ?? state.continueLast ?? false);
   const requestedTopic = state.topic ?? null;
   const requestedRoute = state.route || "new";
@@ -4947,6 +5119,40 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
     }
 
     // 5. Prepare isolated job config (runner-config.json) & self-contained runner script
+    let devspaceRootResult = null;
+    if (provider === "chatgpt" && workspace && localBridge !== "off") {
+      devspaceRootResult = ensureDevspaceWorkspaceRoot(workspace, { autoAdd: true });
+      appendEvent(paths.jobDir, "DEVSPACE_ROOT_ENSURED", {
+        provider: "chatgpt",
+        workspace,
+        ok: devspaceRootResult.ok,
+        status: devspaceRootResult.status,
+        covered_by: devspaceRootResult.covered_by || null,
+        added: devspaceRootResult.added || [],
+        reason: devspaceRootResult.reason || null,
+      });
+      patchJobState(stateDir, jobId, {
+        devspace_workspace: workspace,
+        devspace_root_status: devspaceRootResult.status,
+        local_bridge_status: devspaceRootResult.ok ? "devspace_authorized" : "devspace_unavailable",
+        local_bridge_device: devspaceRootResult.ok ? "ChatGPT DevSpace" : null,
+      });
+      if (localBridge === "require" && !devspaceRootResult.ok) {
+        const errObj = {
+          code: "ERR_BRIDGE_UNPAIRED",
+          message: `ChatGPT DevSpace workspace authorization failed (${devspaceRootResult.status}): ${devspaceRootResult.reason || "unavailable"}`,
+        };
+        const failed = patchJobState(stateDir, jobId, {
+          status: "failed_precondition",
+          phase: "failed_precondition",
+          error: errObj,
+          completed_at: new Date().toISOString(),
+        });
+        appendEvent(paths.jobDir, "JOB_FAILED", { error: errObj, category: "PRECONDITION_ERROR" });
+        return failed;
+      }
+    }
+
     fs.mkdirSync(paths.debugDir, { recursive: true });
     if (downloadArtifacts) {
       fs.mkdirSync(paths.downloadsDir, { recursive: true });
@@ -4990,6 +5196,10 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
       requestedModel: state.model || null,
       thinking,
       files,
+      mountedDirs,
+      workspace: workspace || null,
+      devspaceAutoBind: Boolean(provider === "chatgpt" && workspace && localBridge !== "off" && (!devspaceRootResult || devspaceRootResult.ok)),
+      devspaceRootStatus: devspaceRootResult?.status || null,
       localBridge,
       onApproval,
       allowDegraded,
@@ -5319,8 +5529,37 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
 
       const modelActive = outcome.modelActive || latestState.model_active || null;
       const thinkingActive = outcome.thinkingActive || latestState.thinking_active || null;
-      const bridgeStatus = outcome.localBridgeStatus || latestState.local_bridge_status || null;
-      const bridgeDevice = outcome.localBridgeDevice || latestState.local_bridge_device || null;
+      let bridgeStatus = outcome.localBridgeStatus || latestState.local_bridge_status || null;
+      let bridgeDevice = outcome.localBridgeDevice || latestState.local_bridge_device || null;
+      let devspaceWorkspaceId = latestState.devspace_workspace_id || null;
+
+      if (provider === "chatgpt" && workspace) {
+        const sample = `${markdown}\n${turnText}`;
+        const wsMatch = sample.match(/\b(ws_[a-z0-9]{6,})\b/i);
+        const wsId = wsMatch ? wsMatch[1] : null;
+        if (wsId || /工作区连接成功|workspace\s+connected|直接访问本地工作区/i.test(sample)) {
+          bridgeStatus = "connected";
+          bridgeDevice = wsId ? `ChatGPT DevSpace (${wsId})` : "ChatGPT DevSpace";
+          devspaceWorkspaceId = wsId;
+          appendEvent(paths.jobDir, "BRIDGE_STATUS", {
+            status: "connected",
+            device: bridgeDevice,
+            workspace,
+            workspace_id: wsId,
+          });
+          patchJobState(stateDir, jobId, {
+            local_bridge_status: bridgeStatus,
+            local_bridge_device: bridgeDevice,
+            devspace_workspace_id: wsId,
+          });
+        } else if (/Open workspace响应超时|Open workspace timed out/i.test(sample)) {
+          appendEvent(paths.jobDir, "STATUS_WARNING", {
+            code: "DEVSPACE_OPEN_WORKSPACE_TIMEOUT",
+            workspace,
+            message: "ChatGPT DevSpace Open workspace timed out on page.",
+          });
+        }
+      }
       const turnRenderPng = outcome.turnRenderPng || null;
       const turnRenderTiles = Array.isArray(outcome.turnRenderTiles) ? outcome.turnRenderTiles : (turnRenderPng ? [turnRenderPng] : []);
 
@@ -5480,11 +5719,21 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         turn_render_png: turnRenderPng,
         turn_render_tiles: turnRenderTiles,
         files,
+        dirs,
+        mounted_dirs: mountedDirs,
+        auto_attach_paths: autoAttachPaths,
+        max_auto_attach_retries: maxAutoAttachRetries,
+        ...(existingAutoAttach ? { auto_attach: existingAutoAttach } : {}),
         source,
         driver_kind: resolvedDriverKind,
         safety_mode: effectiveSafetyMode,
         session: sessionMeta,
         downloaded_files: downloadedFiles,
+        dirs,
+        mounted_dirs: mountedDirs,
+        auto_attach_paths: autoAttachPaths,
+        max_auto_attach_retries: maxAutoAttachRetries,
+        ...(existingAutoAttach ? { auto_attach: existingAutoAttach } : {}),
         ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
         ...(toolSummary
           ? {
@@ -5527,6 +5776,11 @@ export async function runResearchJob(stateDir, jobId, opts = {}) {
         gemini_apps: geminiApps,
         session: sessionMeta,
         downloaded_files: downloadedFiles,
+        dirs,
+        mounted_dirs: mountedDirs,
+        auto_attach_paths: autoAttachPaths,
+        max_auto_attach_retries: maxAutoAttachRetries,
+        ...(existingAutoAttach ? { auto_attach: existingAutoAttach } : {}),
         ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
         ...(toolSummary
           ? {

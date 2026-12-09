@@ -58,7 +58,7 @@ Every local file read and CLI output passes through two mandatory defense layers
 | `skill_read` | `read` | Confined `realpathSync` reader for `SKILL.md` & `references/**` of allowed skills |
 | `skill_markitdown` | `read` | Built-in CLI preset (advertised only when probed on host); local workspace path only, no URLs |
 | `skill_aihot` | `read` | Built-in CLI preset (advertised only when probed on host); bounded query (`<=200` chars) |
-| Custom CLI (`tool-bridge.json`) | `read` \| `write` \| `exec` | Loaded **only** from `--tool-config <path>` or `~/.config/web-ai-subagent/tool-bridge.json` (never auto-loaded from `--workspace`!). Runs with `shell: false`, minimal scrubbed `env`, 15s timeout, 256 KiB cap. Defaults to `risk: "exec"` if omitted. |
+| Custom CLI (`tool-bridge.json`) | `read` \| `write` \| `exec` | Loaded **only** from `--tool-config <path>` or `~/.config/web-ai-subagent/tool-bridge.json` (never auto-loaded from `--workspace`!). Runs with `shell: false`, minimal scrubbed `env`, configurable `timeoutMs` (default `15s`, max `600s`), `256 KiB` cap, and optional `outputFiles` (`string[]`) attached to the follow-up hop. Defaults to `risk: "exec"` if omitted. |
 
 Inspect all active and probed tools anytime:
 ```bash
@@ -100,3 +100,40 @@ When `--workspace` is configured, `src/tools/git-audit.mjs` captures a baseline 
 - Every hop debits `1` message from the unified atomic `rate-ledger.json` (no hidden bursts).
 - **Safe mode**: Enforces elapsed-aware send-to-send intra-hop pacing (`max(3000ms, target15to25s - elapsedSinceLastSendMs)`) while preserving `30–45s` cooldown across separate jobs.
 - **Turbo mode**: `1–2s` settle between hops (still subject to `60/h`, `250/24h`, and `WAITING_HUMAN` for non-read tools).
+
+---
+
+## 7. `tool-bridge.json` `outputFiles`, `verifyPresets` & Controlled Closed-Loop Verification (v2.5.0)
+
+### Per-Hop Tool `outputFiles`
+Bridged tools in `tool-bridge.json` can declare optional `outputFiles: string[]` (relative to `--workspace`) and `timeoutMs` (up to `600_000`). After `execBridgeCommand` succeeds, each relative path is resolved inside `wsRoot` through `assertReadableWorkspaceFile`, blocking symlink escapes and credential files while silently skipping missing optional files. Validated paths propagate through `continue_hop.attachments` and are uploaded silently before the next hop submits.
+
+### Closed-Loop Verification (`--verify-*` & `loop` Alias)
+When `run` (or its `loop` alias) receives `--verify-preset <name>`, `--verify-script <path>`, or `--verify-bin <cmd>`, the host runs Turn 0, captures the resulting `session`, and executes up to `--verify-max-rounds` (`1..5`, default `2`) deterministic QA rounds:
+- **Host-Controlled Command Sources**: Mutually exclusive `--verify-preset`, `--verify-script` (validated via `validateSandboxedFilePath`, invoked as `/bin/bash <script> ...`), or `--verify-bin`. Verification commands are **never** parsed or executed from LLM output.
+- **`verifyPresets` in `tool-bridge.json`**: Top-level `verifyPresets.<name>` (`{ bin, args, attachFiles, cwd, timeoutSec, passRegex, failRegex, prompt, envAllowlist }`) loads strictly from `--tool-config` or `~/.config/web-ai-subagent/tool-bridge.json` (never from `--workspace`).
+- **QA Artifacts & Untrusted Wrapping**: `--verify-file <path>` (repeatable) validates local images/logs via `validateSandboxedFilePath` and attaches them to each round's feedback turn. Command `stdout`/`stderr` are scrubbed via `redactSecrets()` and wrapped in randomized `<untrusted_data_<16hex>>` boundaries (`12 KiB` cap).
+- **Fail-Closed Verdict**: Non-zero `exitCode` **always** triggers rework (`reason: "command_failed"`), even if the model reply contains a pass marker; `failRegex` overrides `passRegex`; missing pass marker also triggers rework until `max_rounds_reached`. `WAITING_HUMAN` remains enforced for all LLM `write`/`exec` tool calls.
+
+```json
+{
+  "tools": [
+    {
+      "name": "render_preview",
+      "risk": "exec",
+      "bin": "npm",
+      "args": ["run", "render:preview"],
+      "timeoutMs": 120000,
+      "outputFiles": ["qa/preview.jpg"]
+    }
+  ],
+  "verifyPresets": {
+    "ui-qa": {
+      "bin": "npm",
+      "args": ["run", "qa:verify"],
+      "attachFiles": ["qa/contact_sheet.jpg"],
+      "timeoutSec": 180
+    }
+  }
+}
+```

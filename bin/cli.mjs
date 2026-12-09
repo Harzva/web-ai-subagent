@@ -18,6 +18,7 @@ import {
   writeTextAtomic,
   readJsonSafe,
   appendEvent,
+  patchJobState,
   reapJobIfZombie,
   lookupIdempotentJob,
   saveIdempotency,
@@ -47,12 +48,22 @@ import {
 import {
   computeRunTelemetry,
   summarizeTelemetryLedger,
+  syncLiteLlmPricingCache,
+  getPricingMeta,
 } from "../src/telemetry.mjs";
 import {
   resolveEgoBrowserBin,
   resolveHandoffAlertBin,
   runResearchJob,
 } from "../src/ego-runner.mjs";
+import {
+  normalizeVerifyLoopOptions,
+  runVerifiedClosedLoop,
+} from "../src/verify-loop.mjs";
+import {
+  runAutoAttachSelfHealLoop,
+  resolveExplicitWhitelistRoots,
+} from "../src/auto-attach.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,7 +92,17 @@ const BOOLEAN_FLAGS = new Set([
   "wechat-alert",
 ]);
 
-const REPEATABLE_FLAGS = new Set(["file", "allow-dir", "skill", "allow-skill", "gemini-app"]);
+const REPEATABLE_FLAGS = new Set([
+  "file",
+  "dir",
+  "folder",
+  "allow-dir",
+  "skill",
+  "allow-skill",
+  "gemini-app",
+  "verify-arg",
+  "verify-file",
+]);
 const VALID_ROUTE_MODES = new Set(["new", "auto"]);
 const VALID_GEMINI_TOOLS = new Set(["canvas", "image", "video", "music"]);
 const VALID_GEMINI_APPS = new Set([
@@ -103,10 +124,10 @@ function readPackageMeta() {
     const raw = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
     return {
       name: raw.name || "web-ai-subagent",
-      version: raw.version || "2.2.0",
+      version: raw.version || "2.5.0",
     };
   } catch {
-    return { name: "web-ai-subagent", version: "2.2.0" };
+    return { name: "web-ai-subagent", version: "2.5.0" };
   }
 }
 
@@ -154,10 +175,14 @@ function parseArgs(argv) {
   const positionals = [];
   const flags = {
     file: [],
+    dir: [],
+    folder: [],
     "allow-dir": [],
     skill: [],
     "allow-skill": [],
     "gemini-app": [],
+    "verify-arg": [],
+    "verify-file": [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -188,7 +213,7 @@ function parseArgs(argv) {
           if (next !== undefined && !next.startsWith("--")) {
             flags[key].push(next);
             i += 1;
-          } else if (key === "file") {
+          } else if (key === "file" || key === "verify-file") {
             flags[key].push("");
           }
         } else if (next !== undefined && !next.startsWith("--")) {
@@ -211,11 +236,11 @@ function parseArgs(argv) {
 
 function printHelp() {
   const pkg = readPackageMeta();
-  const help = `${pkg.name} v${pkg.version} — Use logged-in Gemini, ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents
+  const help = `${pkg.name} v${pkg.version} — Use logged-in Claude, Gemini, ChatGPT & DeepSeek web subscriptions as zero-API-cost local AI subagents
 (CLI aliases: web-ai-subagent | web-ai-research | MCP: web-ai-subagent-mcp)
 
 Usage:
-  web-ai-subagent submit --provider <gemini|gemini-plus|chatgpt|deepseek> [--model <name>]
+  web-ai-subagent submit --provider <gemini|gemini-plus|chatgpt|deepseek|claude> [--model <name>]
                          [--task | --deep-research | --search]
                          [--thinking <on|low|medium|high|off>]
                          [--gemini-tool <canvas|image|video|music>] [--gemini-app <csv>]
@@ -226,7 +251,8 @@ Usage:
                          [--no-download-artifacts]
                          [--driver <auto|ego|cdp>] [--cdp-url <url>] [--headless]
                          [--safety <safe|turbo>] [--accept-risk]
-                         [--file <path>]... [--allow-dir <dir>]...
+                         [--file <path|dir>]... [--dir <dir>]... [--folder <dir>]... [--allow-dir <dir>]...
+                         [--auto-attach-paths <auto|off>] [--max-auto-attach-retries <0..3>]
                          [--local-bridge <auto|require|off>]
                          [--on-approval <park|abort>] [--allow-degraded]
                          (--prompt <text> | --prompt-file <path>)
@@ -248,9 +274,17 @@ Usage:
                       [--file <path>]... [--allow-dir <dir>]...
                       [--local-bridge <auto|require|off>]
                       [--on-approval <park|abort>] [--allow-degraded]
+                      [--verify-preset <name> | --verify-bin <cmd> | --verify-script <path>]
+                      [--verify-arg <arg>]... [--verify-file <path>]...
+                      [--verify-max-rounds <1..5>] [--verify-timeout-sec <5..600>]
+                      [--verify-pass-regex <re>] [--verify-fail-regex <re>]
+                      [--verify-prompt <text>] [--verify-cwd <dir>]
                       (--prompt <text> | --prompt-file <path>)
                       [--idempotency-key <key>] [--timeout-sec <n>] [--meta-json <json>]
                       [--stream | --stream-text] [--state-dir <dir>] [--json]
+
+  web-ai-subagent loop --provider <p> (--verify-preset <name> | --verify-bin <cmd> | --verify-script <path>)
+                       [all \`run\` options above] (--prompt <text> | --prompt-file <path>)
 
   web-ai-subagent approve <jobId> <callId> (--yes | --no | --abort) [--state-dir <dir>] [--json]
   web-ai-subagent tools list [--tools <none|readonly|write|all|csv>] [--workspace <dir>]
@@ -285,6 +319,7 @@ Usage:
   web-ai-subagent result <jobId> [--state-dir <dir>] [--json]
   web-ai-subagent list [--limit 20] [--provider <gemini|chatgpt|deepseek>] [--status <s>] [--state-dir <dir>] [--json]
   web-ai-subagent stats [--state-dir <dir>] [--json]
+  web-ai-subagent pricing-sync [--url <url>] [--timeout-ms <ms>] [--state-dir <dir>] [--json]
   web-ai-subagent resume --provider <gemini|chatgpt|deepseek> [--state-dir <dir>] [--json]
   web-ai-subagent doctor [--clean] [--allow-dir <dir>]... [--state-dir <dir>] [--json]
   web-ai-subagent --version | -v
@@ -298,6 +333,19 @@ Sessions, Downloads, Drivers & Safety:
   --driver auto|ego|cdp    Default "auto": probes Ego Lite first, falls back to Chrome/Edge CDP (127.0.0.1:9222).
   --safety safe|turbo      Default "safe": 30-45s cooldown, 12/h, 50/24h, headless forbidden.
                            "turbo" requires --accept-risk (0s cooldown, 60/h, 250/24h, 30m auto-revert).
+
+Controlled Closed-Loop Verification (run --verify-* / loop):
+  --verify-preset <name>   Run a named verifyPresets.<name> entry from --tool-config or ~/.config/web-ai-subagent/tool-bridge.json.
+  --verify-bin <cmd>       Host-whitelisted binary to execute after Turn 0 (mutually exclusive with --verify-preset / --verify-script).
+  --verify-script <path>   Local shell script to run via /bin/bash (sandbox-validated, mutually exclusive with --verify-preset / --verify-bin).
+  --verify-arg <arg>       Repeatable argument appended to the verification command.
+  --verify-file <path>     Repeatable QA artifact (image/log) sandbox-validated & auto-attached to each feedback round.
+  --verify-max-rounds <n>  Max verification rework rounds (1..5, default: 2).
+  --verify-timeout-sec <n> Per-round command timeout in seconds (5..600, default: 300).
+  --verify-pass-regex <re> Custom regex marking pass verdict (fail-closed if exit code != 0).
+  --verify-fail-regex <re> Custom regex forcing rework verdict (overrides pass regex).
+  --verify-prompt <text>   Additional review instructions appended to each verification feedback round.
+  --verify-cwd <dir>       Working directory for verification command execution.
 
 Exit Codes:
   0  Completed / OK
@@ -344,7 +392,7 @@ function parseMetaJson(raw) {
 }
 
 function getKnownProvidersSet() {
-  return new Set([...VALID_PROVIDERS, "deepseek"]);
+  return new Set([...VALID_PROVIDERS, "deepseek", "claude"]);
 }
 
 function validateProvider(provider) {
@@ -354,7 +402,7 @@ function validateProvider(provider) {
   if (!norm || !known.has(norm)) {
     throw new PreconditionError(
       "INVALID_PROVIDER",
-      `Invalid or missing --provider "${provider || ""}". Expected "gemini", "gemini-plus", "chatgpt", or "deepseek".`
+      `Invalid or missing --provider "${provider || ""}". Expected "gemini", "gemini-plus", "chatgpt", "deepseek", or "claude".`
     );
   }
   return norm;
@@ -534,10 +582,14 @@ function validateDriverSafetyAndSessionFlags(flags) {
   };
 }
 
-function buildValidatedSpec(stateDir, flags) {
+function buildValidatedSpec(stateDir, flags, promptForScan = "") {
   const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
   const allowedRoots = getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs });
   const extra = validateDriverSafetyAndSessionFlags(flags);
+  const rawDirs = [
+    ...(Array.isArray(flags.dir) ? flags.dir : []),
+    ...(Array.isArray(flags.folder) ? flags.folder : []),
+  ].filter(Boolean);
 
   const spec = normalizeRunSpec(
     {
@@ -571,6 +623,11 @@ function buildValidatedSpec(stateDir, flags) {
       geminiTool: extra.geminiTool,
       geminiApps: extra.geminiApps,
       files: Array.isArray(flags.file) ? flags.file : [],
+      dirs: rawDirs,
+      allowDirs,
+      autoAttachPaths: flags["auto-attach-paths"],
+      maxAutoAttachRetries: flags["max-auto-attach-retries"],
+      prompt: promptForScan,
       timeoutSec: flags["timeout-sec"],
       source: typeof flags.source === "string" ? flags.source : "cli",
     },
@@ -580,6 +637,7 @@ function buildValidatedSpec(stateDir, flags) {
       enforceAllowedRoots: allowDirs.length > 0,
       allowedRoots,
       extraDirs: allowDirs,
+      prompt: promptForScan,
     }
   );
 
@@ -656,6 +714,11 @@ function formatStatusResponse(state) {
     session: state.session || null,
     downloaded_files: Array.isArray(state.downloaded_files) ? state.downloaded_files : [],
     files: Array.isArray(state.files) ? state.files : [],
+    dirs: Array.isArray(state.dirs) ? state.dirs : [],
+    mounted_dirs: Array.isArray(state.mounted_dirs) ? state.mounted_dirs : [],
+    auto_attach_paths: state.auto_attach_paths || "auto",
+    max_auto_attach_retries: Number.isInteger(state.max_auto_attach_retries) ? state.max_auto_attach_retries : 1,
+    auto_attach: state.auto_attach || null,
     local_bridge: state.local_bridge || null,
     local_bridge_status: state.local_bridge_status || null,
     local_bridge_device: state.local_bridge_device || null,
@@ -688,6 +751,44 @@ function getExitCodeForJobState(state) {
   return EXIT_CODES.RUNTIME_ERROR;
 }
 
+function appendVerifyCliFlags(workerArgs, flags = {}) {
+  const pushStr = (flagName) => {
+    const val = typeof flags[flagName] === "string" ? flags[flagName].trim() : "";
+    if (val) workerArgs.push(`--${flagName}`, val);
+  };
+  pushStr("verify-preset");
+  pushStr("verify-script");
+  pushStr("verify-bin");
+  pushStr("verify-max-rounds");
+  pushStr("verify-timeout-sec");
+  pushStr("verify-pass-regex");
+  pushStr("verify-fail-regex");
+  pushStr("verify-prompt");
+  pushStr("verify-cwd");
+  pushStr("tool-config");
+  if (Array.isArray(flags["verify-arg"])) {
+    for (const a of flags["verify-arg"]) {
+      if (a !== undefined && a !== null && String(a) !== "") {
+        workerArgs.push("--verify-arg", String(a));
+      }
+    }
+  }
+  if (Array.isArray(flags["verify-file"])) {
+    for (const f of flags["verify-file"]) {
+      if (typeof f === "string" && f.trim()) {
+        workerArgs.push("--verify-file", f.trim());
+      }
+    }
+  }
+  if (Array.isArray(flags["allow-dir"])) {
+    for (const d of flags["allow-dir"]) {
+      if (typeof d === "string" && d.trim()) {
+        workerArgs.push("--allow-dir", d.trim());
+      }
+    }
+  }
+}
+
 function createInitialJob(
   stateDir,
   {
@@ -695,6 +796,7 @@ function createInitialJob(
     prompt,
     idempotencyKey,
     meta,
+    verifyLoop = null,
     status = "queued",
     phase = "queued",
     error = null,
@@ -726,6 +828,12 @@ function createInitialJob(
     geminiTool = null,
     geminiApps = [],
     filePaths,
+    dirs = [],
+    mountedDirs = [],
+    allowDirs = [],
+    autoAttachPaths = "auto",
+    maxAutoAttachRetries = 1,
+    autoAttach = null,
     localBridge,
     onApproval,
     allowDegraded,
@@ -774,9 +882,16 @@ function createInitialJob(
     redactions_count: 0,
     pending_approval: null,
     workspace_changes: null,
+    verify_loop: verifyLoop || null,
     session: null,
     downloaded_files: [],
     files,
+    dirs: Array.isArray(dirs) ? dirs : [],
+    mounted_dirs: Array.isArray(mountedDirs) ? mountedDirs : [],
+    allow_dirs: Array.isArray(allowDirs) ? allowDirs : [],
+    auto_attach_paths: autoAttachPaths || "auto",
+    max_auto_attach_retries: Number.isInteger(maxAutoAttachRetries) ? maxAutoAttachRetries : 1,
+    auto_attach: autoAttach || null,
     local_bridge: localBridge || "off",
     local_bridge_status: null,
     local_bridge_device: null,
@@ -827,6 +942,10 @@ function createInitialJob(
     gemini_tool: geminiTool || null,
     gemini_apps: Array.isArray(geminiApps) ? geminiApps : [],
     files,
+    dirs: Array.isArray(dirs) ? dirs : [],
+    mounted_dir_count: Array.isArray(mountedDirs) ? mountedDirs.length : 0,
+    auto_attach_paths: autoAttachPaths || "auto",
+    auto_attach_proactive_count: autoAttach?.proactive_count || 0,
     local_bridge: localBridge || "off",
     on_approval: onApproval || "abort",
     allow_degraded: Boolean(allowDegraded),
@@ -844,10 +963,34 @@ function createInitialJob(
 
 async function cmdSubmit(stateDir, flags) {
   // Validate inputs via normalizeRunSpec BEFORE acquiring locks or spawning workers
-  const spec = buildValidatedSpec(stateDir, flags);
+  const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
+  const allowedRoots = allowDirs.length > 0 ? getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs }) : null;
+  const verifyConfig = normalizeVerifyLoopOptions(flags, {
+    homeDir: getRealHome(),
+    stateDir,
+    allowedRoots,
+  });
+  let promptForScan = "";
+  try {
+    promptForScan = resolvePromptFromFlags(flags);
+  } catch {
+    promptForScan = "";
+  }
+  const spec = buildValidatedSpec(stateDir, flags, promptForScan);
   const prompt = resolvePromptFromFlags(flags);
   const idempotencyKey = typeof flags["idempotency-key"] === "string" ? flags["idempotency-key"].trim() : null;
   const meta = parseMetaJson(flags["meta-json"]);
+  const initialVerifyPlaceholder = verifyConfig
+    ? {
+        status: "running",
+        source: verifyConfig.source,
+        preset: verifyConfig.presetName || null,
+        cmd_summary: verifyConfig.cmdSummary,
+        max_rounds: verifyConfig.maxRounds,
+        rounds_completed: 0,
+        rounds: [],
+      }
+    : null;
 
   ensureStateDirs(stateDir);
 
@@ -930,6 +1073,7 @@ async function cmdSubmit(stateDir, flags) {
     prompt,
     idempotencyKey,
     meta,
+    verifyLoop: initialVerifyPlaceholder,
   });
 
   if (!flags["no-spawn"]) {
@@ -938,6 +1082,7 @@ async function cmdSubmit(stateDir, flags) {
     try {
       const workerArgs = [__filename, "run", "--job-id", jobId, "--state-dir", stateDir];
       if (flags["wechat-alert"]) workerArgs.push("--wechat-alert");
+      if (verifyConfig) appendVerifyCliFlags(workerArgs, flags);
       const child = spawn(process.execPath, workerArgs, {
         detached: true,
         stdio: ["ignore", logFd, logFd],
@@ -983,6 +1128,11 @@ async function cmdSubmit(stateDir, flags) {
     gemini_tool: spec.geminiTool || null,
     gemini_apps: Array.isArray(spec.geminiApps) ? spec.geminiApps : [],
     files: spec.filePaths,
+    dirs: spec.dirs,
+    mounted_dirs: spec.mountedDirs,
+    auto_attach_paths: spec.autoAttachPaths,
+    max_auto_attach_retries: spec.maxAutoAttachRetries,
+    auto_attach: spec.autoAttach,
     local_bridge: spec.localBridge,
     on_approval: spec.onApproval,
     allow_degraded: spec.allowDegraded,
@@ -1123,13 +1273,54 @@ function emitStreamEvent(ev, rawTextMode, tracker) {
     case "NEEDS_HUMAN":
       process.stderr.write(`[needs_human] ${ev.reason || ""} ${ev.url || ""}\n`);
       break;
+    case "VERIFY_ROUND_START":
+      if (tracker.sawTextDelta && !tracker.endedWithNewline) {
+        process.stdout.write("\n");
+        tracker.endedWithNewline = true;
+      }
+      if (Number(ev.round) > 1) {
+        process.stderr.write("[verify] REWORK\n");
+      }
+      process.stderr.write(
+        `[verify round ${ev.round}/${ev.max_rounds}] running ${ev.cmd_summary || "command"}...\n`
+      );
+      break;
+    case "VERIFY_CMD_EXECUTED":
+      tracker.lastVerifyExitCode = ev.exit_code;
+      break;
+    case "VERIFY_ARTIFACT_ATTACHED": {
+      const exitPart = tracker.lastVerifyExitCode !== undefined ? `exit=${tracker.lastVerifyExitCode} ` : "";
+      const attachedNames = Array.isArray(ev.attached_files) && ev.attached_files.length
+        ? ev.attached_files.map((f) => path.basename(f)).join(",")
+        : "none";
+      const missingPart = Array.isArray(ev.missing_files) && ev.missing_files.length
+        ? ` missing=${ev.missing_files.map((f) => path.basename(f)).join(",")}`
+        : "";
+      process.stderr.write(`[verify] ${exitPart}attached=${attachedNames}${missingPart}\n`);
+      break;
+    }
+    case "VERIFY_FEEDBACK_SENT":
+      process.stderr.write(
+        `[verify] feedback sent (round=${ev.round}, attached=${ev.attached_count ?? 0})\n`
+      );
+      break;
+    case "VERIFY_LOOP_PASSED":
+      process.stderr.write(
+        `[verify] PASSED (round=${ev.round}/${ev.max_rounds}, reason=${ev.reason || "pass_marker_matched"})\n`
+      );
+      break;
+    case "VERIFY_LOOP_EXHAUSTED":
+      process.stderr.write(
+        `[verify] REWORK (max rounds reached ${ev.rounds_completed}/${ev.max_rounds}, reason=${ev.last_reason || "no_pass_marker"})\n`
+      );
+      break;
     default:
       break;
   }
 }
 
 function attachTelemetrySavings(stateDir, jobId, state, resDoc) {
-  if (resDoc?.telemetry?.cost_saved_est) {
+  if (resDoc?.telemetry?.cost_saved_est?.breakdown) {
     return {
       telemetry: resDoc.telemetry,
       cost_saved_est: resDoc.telemetry.cost_saved_est,
@@ -1141,6 +1332,7 @@ function attachTelemetrySavings(stateDir, jobId, state, resDoc) {
   const markdown =
     resDoc?.markdown ?? (fs.existsSync(paths.markdownPath) ? fs.readFileSync(paths.markdownPath, "utf8") : "");
   const tel = computeRunTelemetry({
+    stateDir,
     state,
     prompt,
     markdown,
@@ -1153,13 +1345,13 @@ function attachTelemetrySavings(stateDir, jobId, state, resDoc) {
   };
 }
 
-async function cmdRun(stateDir, flags) {
+async function cmdRun(stateDir, flags, opts = {}) {
   const streamNdjson = Boolean(flags.stream);
   const streamRaw = Boolean(flags["stream-text"]);
   const streaming = streamNdjson || streamRaw;
-  const streamTracker = { sawTextDelta: false, endedWithNewline: true };
+  const streamTracker = { sawTextDelta: false, endedWithNewline: true, lastVerifyExitCode: undefined };
 
-  const emitFinalRunResult = (jobId, finalState) => {
+  const buildRunPayload = (jobId, finalState) => {
     const { resultPath, markdownPath } = getJobPaths(stateDir, jobId);
     const resDoc = finalState.status === "completed" ? readJsonSafe(resultPath, null) : null;
     const telExtra = finalState.status === "completed" ? attachTelemetrySavings(stateDir, jobId, finalState, resDoc) : null;
@@ -1179,6 +1371,7 @@ async function cmdRun(stateDir, flags) {
     const pendingApproval = resDoc?.pending_approval ?? finalState.pending_approval ?? null;
     const approvalCommand = buildApprovalCommand(jobId, pendingApproval);
     const workspaceChanges = resDoc?.workspace_changes ?? finalState.workspace_changes ?? null;
+    const verifyLoop = resDoc?.verify_loop ?? finalState.verify_loop ?? null;
 
     const payload = resDoc
       ? {
@@ -1195,6 +1388,7 @@ async function cmdRun(stateDir, flags) {
           pending_approval: pendingApproval,
           approval_command: approvalCommand,
           workspace_changes: workspaceChanges,
+          verify_loop: verifyLoop,
           gemini_plus: Boolean(resDoc.gemini_plus ?? finalState.gemini_plus),
           gemini_tool: resDoc.gemini_tool ?? finalState.gemini_tool ?? null,
           gemini_apps: Array.isArray(resDoc.gemini_apps)
@@ -1205,6 +1399,11 @@ async function cmdRun(stateDir, flags) {
           session: sessionInfo,
           downloaded_files: downloadedFiles,
           files: Array.isArray(resDoc.files) ? resDoc.files : Array.isArray(finalState.files) ? finalState.files : [],
+          dirs: Array.isArray(resDoc.dirs) ? resDoc.dirs : Array.isArray(finalState.dirs) ? finalState.dirs : [],
+          mounted_dirs: Array.isArray(resDoc.mounted_dirs) ? resDoc.mounted_dirs : Array.isArray(finalState.mounted_dirs) ? finalState.mounted_dirs : [],
+          auto_attach_paths: resDoc.auto_attach_paths ?? finalState.auto_attach_paths ?? "auto",
+          max_auto_attach_retries: Number.isInteger(resDoc.max_auto_attach_retries) ? resDoc.max_auto_attach_retries : (Number.isInteger(finalState.max_auto_attach_retries) ? finalState.max_auto_attach_retries : 1),
+          auto_attach: resDoc.auto_attach ?? finalState.auto_attach ?? null,
           local_bridge: resDoc.local_bridge ?? finalState.local_bridge ?? null,
           local_bridge_status: resDoc.local_bridge_status ?? finalState.local_bridge_status ?? null,
           local_bridge_device: resDoc.local_bridge_device ?? finalState.local_bridge_device ?? null,
@@ -1221,11 +1420,43 @@ async function cmdRun(stateDir, flags) {
           pending_approval: pendingApproval,
           approval_command: approvalCommand,
           workspace_changes: workspaceChanges,
+          verify_loop: verifyLoop,
           session: sessionInfo,
           downloaded_files: downloadedFiles,
           ok: finalState.status === "completed",
           ...(telExtra || {}),
         };
+
+    return {
+      payload,
+      resDoc,
+      markdownPath,
+      telExtra,
+      sessionInfo,
+      downloadedFiles,
+      hopCount,
+      redactionsCount,
+      pendingApproval,
+      approvalCommand,
+      workspaceChanges,
+    };
+  };
+
+  const emitFinalRunResult = (jobId, finalState, extraPayloadFields = null) => {
+    const built = buildRunPayload(jobId, finalState);
+    const payload = extraPayloadFields ? { ...built.payload, ...extraPayloadFields } : built.payload;
+    const {
+      resDoc,
+      markdownPath,
+      telExtra,
+      sessionInfo,
+      downloadedFiles,
+      hopCount,
+      redactionsCount,
+      pendingApproval,
+      approvalCommand,
+      workspaceChanges,
+    } = built;
 
     const exitCode = getExitCodeForJobState(finalState);
 
@@ -1295,107 +1526,480 @@ async function cmdRun(stateDir, flags) {
     }
   };
 
-  if (flags["job-id"]) {
-    ensureStateDirs(stateDir);
-    const jobId = String(flags["job-id"]).trim();
-    const finalState = await runResearchJob(stateDir, jobId, {
-      wechatAlert: Boolean(flags["wechat-alert"]),
-      onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
-    });
-    emitFinalRunResult(jobId, finalState);
-    return;
+  // Validate closed-loop verification flags upfront (before touching locks/state)
+  const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
+  const allowedRoots = allowDirs.length > 0 ? getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs }) : null;
+  const verifyConfig = normalizeVerifyLoopOptions(flags, {
+    homeDir: getRealHome(),
+    stateDir,
+    allowedRoots,
+  });
+  if (opts.requireVerify && !verifyConfig) {
+    throw new PreconditionError(
+      "VERIFY_CMD_INVALID",
+      "Subcommand `loop` requires one of --verify-preset, --verify-bin, or --verify-script."
+    );
   }
 
-  // Foreground synchronous run: validate via normalizeRunSpec BEFORE touching locks/state
-  const spec = buildValidatedSpec(stateDir, flags);
-  const prompt = resolvePromptFromFlags(flags);
+  const existingJobId = flags["job-id"] ? String(flags["job-id"]).trim() : null;
+  if (existingJobId) {
+    if (opts.requireVerify) {
+      throw new PreconditionError(
+        "VERIFY_CMD_INVALID",
+        "Subcommand `loop` does not support --job-id; provide --provider and --verify-preset, --verify-bin, or --verify-script."
+      );
+    }
+    ensureStateDirs(stateDir);
+    const preState = readJobState(stateDir, existingJobId);
+    const hasAutoAttachWhitelist =
+      preState &&
+      (preState.auto_attach_paths || "auto") === "auto" &&
+      (Number.isInteger(preState.max_auto_attach_retries) ? preState.max_auto_attach_retries : 1) > 0 &&
+      resolveExplicitWhitelistRoots([
+        ...(Array.isArray(preState.allow_dirs) ? preState.allow_dirs : []),
+        ...(preState.workspace ? [preState.workspace] : []),
+        ...allowDirs,
+      ]).length > 0;
+    if (!verifyConfig && !hasAutoAttachWhitelist) {
+      const finalState = await runResearchJob(stateDir, existingJobId, {
+        wechatAlert: Boolean(flags["wechat-alert"]),
+        onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
+      });
+      emitFinalRunResult(existingJobId, finalState);
+      return;
+    }
+  }
+
+  // Foreground synchronous or resumed-job-id run: validate via normalizeRunSpec BEFORE touching locks/state
+  let spec;
+  let prompt;
+  if (existingJobId) {
+    const existingState = readJobState(stateDir, existingJobId);
+    if (!existingState) fail("JOB_NOT_FOUND", `Job not found: ${existingJobId}`);
+    const existingPaths = getJobPaths(stateDir, existingJobId);
+    prompt = fs.existsSync(existingPaths.promptPath) ? fs.readFileSync(existingPaths.promptPath, "utf8").trim() : "";
+    spec = {
+      provider: existingState.provider,
+      mode: existingState.mode || "standard",
+      model: existingState.model || null,
+      thinking: existingState.thinking || null,
+      localBridge: existingState.local_bridge || "off",
+      onApproval: existingState.on_approval || "abort",
+      allowDegraded: Boolean(existingState.allow_degraded),
+      driver: existingState.driver || "auto",
+      cdpUrl: existingState.cdp_url || null,
+      safety: existingState.safety || null,
+      acceptRisk: Boolean(existingState.accept_risk),
+      headless: Boolean(existingState.headless),
+      session: existingState.session_ref || null,
+      continueLast: Boolean(existingState.continue_last),
+      topic: existingState.topic || null,
+      route: existingState.route || "new",
+      downloadArtifacts: existingState.download_artifacts !== false,
+      tools: existingState.tools || "none",
+      workspace: existingState.workspace || null,
+      skillDirs: Array.isArray(existingState.skill_dirs) ? existingState.skill_dirs : [],
+      allowSkills: Array.isArray(existingState.allow_skills) ? existingState.allow_skills : [],
+      maxToolHops: Number.isInteger(existingState.max_tool_hops) ? existingState.max_tool_hops : 4,
+      toolConfig: existingState.tool_config || null,
+      geminiPlus: Boolean(existingState.gemini_plus),
+      geminiTool: existingState.gemini_tool || null,
+      geminiApps: Array.isArray(existingState.gemini_apps) ? existingState.gemini_apps : [],
+      filePaths: Array.isArray(existingState.files) ? existingState.files : [],
+      dirs: Array.isArray(existingState.dirs) ? existingState.dirs : [],
+      mountedDirs: Array.isArray(existingState.mounted_dirs) ? existingState.mounted_dirs : [],
+      allowDirs: Array.isArray(existingState.allow_dirs) ? existingState.allow_dirs : allowDirs,
+      autoAttachPaths: existingState.auto_attach_paths || "auto",
+      maxAutoAttachRetries: Number.isInteger(existingState.max_auto_attach_retries) ? existingState.max_auto_attach_retries : 1,
+      autoAttach: existingState.auto_attach || null,
+      timeoutSec: existingState.timeout_sec || null,
+      source: existingState.source || "cli",
+    };
+  } else {
+    let promptForScan = "";
+    try {
+      promptForScan = resolvePromptFromFlags(flags);
+    } catch {
+      promptForScan = "";
+    }
+    spec = buildValidatedSpec(stateDir, flags, promptForScan);
+    prompt = resolvePromptFromFlags(flags);
+  }
   const idempotencyKey = typeof flags["idempotency-key"] === "string" ? flags["idempotency-key"].trim() : null;
   const meta = parseMetaJson(flags["meta-json"]);
 
   ensureStateDirs(stateDir);
 
-  if (idempotencyKey) {
-    const existing = lookupIdempotentJob(stateDir, idempotencyKey);
-    if (existing && existing.reused && existing.state.status === "completed") {
-      const { resultPath } = getJobPaths(stateDir, existing.job_id);
-      const resDoc = readJsonSafe(resultPath, null);
-      if (resDoc) {
-        if (streamNdjson) {
-          process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...resDoc, reused: true })}\n`);
-        } else if (streamRaw) {
-          process.stdout.write(`${resDoc.markdown || ""}\n`);
-        } else {
-          printJson({ ...resDoc, reused: true });
+  const runExistingJobTurn = async (jobId) => {
+    streamTracker.sawTextDelta = false;
+    const finalState = await runResearchJob(stateDir, jobId, {
+      wechatAlert: Boolean(flags["wechat-alert"]),
+      onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
+    });
+    const built = buildRunPayload(jobId, finalState);
+    const mdText =
+      built.payload.markdown ||
+      (fs.existsSync(built.markdownPath) ? fs.readFileSync(built.markdownPath, "utf8").trim() : "");
+    return {
+      ...built.payload,
+      ok: finalState.status === "completed",
+      status: finalState.status === "waiting_human" ? "WAITING_HUMAN" : finalState.status,
+      session_id: built.sessionInfo?.session_id || null,
+      conversation_url: built.sessionInfo?.conversation_url || null,
+      answer_markdown: mdText,
+      _job_id: jobId,
+      _final_state: finalState,
+      _payload: built.payload,
+    };
+  };
+
+  const executeTurn = async (turnSpec, turnPrompt, { turnIdempotencyKey = null } = {}) => {
+    if (turnIdempotencyKey) {
+      const existing = lookupIdempotentJob(stateDir, turnIdempotencyKey);
+      if (existing && existing.reused && existing.state.status === "completed") {
+        const { resultPath } = getJobPaths(stateDir, existing.job_id);
+        const resDoc = readJsonSafe(resultPath, null);
+        if (resDoc) {
+          return {
+            ...resDoc,
+            reused: true,
+            ok: true,
+            status: "completed",
+            session_id: resDoc.session?.session_id || null,
+            conversation_url: resDoc.session?.conversation_url || null,
+            answer_markdown: resDoc.markdown || "",
+            _reused: true,
+            _job_id: existing.job_id,
+            _final_state: existing.state,
+            _payload: { ...resDoc, reused: true },
+          };
         }
-        return;
       }
     }
-  }
 
-  const cb = getCircuitBreaker(stateDir, spec.provider);
-  if (cb.state === "OPEN") {
-    const errObj = {
-      code: "CIRCUIT_OPEN",
-      message: `Provider ${spec.provider} circuit breaker is OPEN (${cb.reason || "needs_human"}).`,
-    };
-    const { jobId, state } = createInitialJob(stateDir, {
-      spec,
-      prompt,
-      idempotencyKey: null,
+    const cb = getCircuitBreaker(stateDir, turnSpec.provider);
+    if (cb.state === "OPEN") {
+      const errObj = {
+        code: "CIRCUIT_OPEN",
+        message: `Provider ${turnSpec.provider} circuit breaker is OPEN (${cb.reason || "needs_human"}).`,
+      };
+      const { jobId, state } = createInitialJob(stateDir, {
+        spec: turnSpec,
+        prompt: turnPrompt,
+        idempotencyKey: null,
+        meta,
+        status: "blocked_by_circuit",
+        phase: "blocked_by_circuit",
+        error: errObj,
+      });
+      const blockedPayload = {
+        ok: false,
+        job_id: jobId,
+        provider: turnSpec.provider,
+        mode: turnSpec.mode,
+        model: turnSpec.model,
+        thinking: turnSpec.thinking,
+        driver: turnSpec.driver,
+        safety: turnSpec.safety,
+        session_ref: turnSpec.session,
+        topic: turnSpec.topic,
+        route: turnSpec.route,
+        download_artifacts: turnSpec.downloadArtifacts,
+        files: turnSpec.filePaths,
+        local_bridge: turnSpec.localBridge,
+        on_approval: turnSpec.onApproval,
+        allow_degraded: turnSpec.allowDegraded,
+        source: turnSpec.source,
+        status: "blocked_by_circuit",
+        created_at: state.created_at,
+        error: errObj,
+        circuit_breaker: cb,
+      };
+      return {
+        ...blockedPayload,
+        ok: false,
+        status: "blocked_by_circuit",
+        _blocked: true,
+        _job_id: jobId,
+        _final_state: state,
+        _payload: blockedPayload,
+      };
+    }
+
+    const { jobId } = createInitialJob(stateDir, {
+      spec: turnSpec,
+      prompt: turnPrompt,
+      idempotencyKey: turnIdempotencyKey,
       meta,
-      status: "blocked_by_circuit",
-      phase: "blocked_by_circuit",
-      error: errObj,
     });
-    const blockedPayload = {
-      ok: false,
-      job_id: jobId,
+
+    streamTracker.sawTextDelta = false;
+    const finalState = await runResearchJob(stateDir, jobId, {
+      wechatAlert: Boolean(flags["wechat-alert"]),
+      onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
+    });
+    const built = buildRunPayload(jobId, finalState);
+    const mdText =
+      built.payload.markdown ||
+      (fs.existsSync(built.markdownPath) ? fs.readFileSync(built.markdownPath, "utf8").trim() : "");
+    return {
+      ...built.payload,
+      ok: finalState.status === "completed",
+      status: finalState.status === "waiting_human" ? "WAITING_HUMAN" : finalState.status,
+      session_id: built.sessionInfo?.session_id || null,
+      conversation_url: built.sessionInfo?.conversation_url || null,
+      answer_markdown: mdText,
+      _job_id: jobId,
+      _final_state: finalState,
+      _payload: built.payload,
+    };
+  };
+
+  if (!verifyConfig) {
+    const firstTurn = existingJobId
+      ? await runExistingJobTurn(existingJobId)
+      : await executeTurn(spec, prompt, { turnIdempotencyKey: idempotencyKey });
+    if (firstTurn._reused) {
+      if (streamNdjson) {
+        process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...firstTurn._payload })}\n`);
+      } else if (streamRaw) {
+        process.stdout.write(`${firstTurn.markdown || ""}\n`);
+      } else {
+        printJson(firstTurn._payload);
+      }
+      return;
+    }
+    if (firstTurn._blocked) {
+      if (streamNdjson) {
+        process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...firstTurn._payload })}\n`);
+      } else if (streamRaw) {
+        process.stderr.write(`[error] ${firstTurn.error?.code}: ${firstTurn.error?.message}\n`);
+      } else {
+        printJson(firstTurn._payload);
+      }
+      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
+      return;
+    }
+
+    // Reactive post-send auto-attach self-healing loop (strictly bounded & whitelisted)
+    const whitelistForHeal = [
+      ...(Array.isArray(spec.allowDirs) ? spec.allowDirs : []),
+      ...allowDirs,
+      ...(spec.workspace ? [spec.workspace] : []),
+    ];
+    const alreadyAttached = [
+      ...(Array.isArray(spec.filePaths) ? spec.filePaths : []),
+      ...(Array.isArray(spec.dirs) ? spec.dirs : []),
+    ];
+    const healRes = await runAutoAttachSelfHealLoop({
+      initialTurnResult: firstTurn,
+      initialPrompt: prompt,
       provider: spec.provider,
       mode: spec.mode,
-      model: spec.model,
-      thinking: spec.thinking,
-      driver: spec.driver,
-      safety: spec.safety,
-      session_ref: spec.session,
-      topic: spec.topic,
-      route: spec.route,
-      download_artifacts: spec.downloadArtifacts,
-      files: spec.filePaths,
-      local_bridge: spec.localBridge,
-      on_approval: spec.onApproval,
-      allow_degraded: spec.allowDegraded,
-      source: spec.source,
-      status: "blocked_by_circuit",
-      created_at: state.created_at,
-      error: errObj,
-      circuit_breaker: cb,
-    };
-    if (streamNdjson) {
-      process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...blockedPayload })}\n`);
-      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
-    } else if (streamRaw) {
-      process.stderr.write(`[error] ${errObj.code}: ${errObj.message}\n`);
-      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
-    } else {
-      printJson(blockedPayload);
-      process.exitCode = EXIT_CODES.RUNTIME_ERROR;
+      localBridge: spec.localBridge,
+      autoAttachMode: spec.autoAttachPaths || "auto",
+      maxRetries: Number.isInteger(spec.maxAutoAttachRetries) ? spec.maxAutoAttachRetries : 1,
+      whitelistDirs: whitelistForHeal,
+      alreadyAttachedPaths: alreadyAttached,
+      proactiveMatched: Array.isArray(spec.autoAttach?.attached_items) ? spec.autoAttach.attached_items : [],
+      stateDir,
+      onEvent: (type, payload) => {
+        if (firstTurn._job_id) {
+          try {
+            const { jobDir } = getJobPaths(stateDir, firstTurn._job_id);
+            appendEvent(jobDir, type, payload);
+          } catch {}
+        }
+        if (streaming) {
+          emitStreamEvent({ ts: new Date().toISOString(), type, ...payload }, streamRaw, streamTracker);
+        }
+      },
+      runFollowUpTurnFn: async (followUp) => {
+        const followSpec = {
+          ...spec,
+          session: followUp.session || spec.session || null,
+          continueLast: followUp.session ? false : Boolean(spec.continueLast),
+          route: "new",
+          filePaths: Array.isArray(followUp.files) ? followUp.files : [],
+          mountedDirs: Array.isArray(followUp.mountedDirs) ? followUp.mountedDirs : [],
+          dirs: Array.isArray(followUp.attachedSources)
+            ? followUp.attachedSources.filter((s) => s.kind === "directory").map((s) => s.path)
+            : [],
+          autoAttachPaths: "off",
+        };
+        return await executeTurn(followSpec, followUp.prompt, { turnIdempotencyKey: null });
+      },
+    });
+
+    const resolvedTurn = healRes.final_result || firstTurn;
+    const autoAttachSummary = healRes.auto_attach;
+    if (autoAttachSummary && (autoAttachSummary.proactive_count > 0 || autoAttachSummary.reactive_attempts > 0)) {
+      const persistHealIds = Array.from(new Set([existingJobId, firstTurn._job_id, resolvedTurn._job_id].filter(Boolean)));
+      for (const pid of persistHealIds) {
+        try {
+          patchJobState(stateDir, pid, { auto_attach: autoAttachSummary });
+        } catch {}
+      }
+      if (resolvedTurn._job_id) {
+        try {
+          const rPaths = getJobPaths(stateDir, resolvedTurn._job_id);
+          const existingRes = readJsonSafe(rPaths.resultPath, null);
+          if (existingRes) {
+            lockStore.writeJsonAtomic(rPaths.resultPath, { ...existingRes, auto_attach: autoAttachSummary });
+          }
+        } catch {}
+      }
     }
+    const finalStateToEmit = readJobState(stateDir, resolvedTurn._job_id) || resolvedTurn._final_state;
+    emitFinalRunResult(resolvedTurn._job_id, finalStateToEmit, autoAttachSummary ? { auto_attach: autoAttachSummary } : {});
     return;
   }
 
-  const { jobId } = createInitialJob(stateDir, {
-    spec,
+  const initialSpec = {
+    ...spec,
     prompt,
-    idempotencyKey,
-    meta,
+    files: spec.filePaths,
+    stateDir,
+  };
+
+  const recordedVerifyEvents = [];
+  let activeVerifyJobId = existingJobId || null;
+  let latestVerifyJobId = existingJobId || null;
+
+  const loopRes = await runVerifiedClosedLoop({
+    initialSpec,
+    verifyConfig,
+    onEvent: (type, payload) => {
+      recordedVerifyEvents.push({ type, payload });
+      if (activeVerifyJobId) {
+        try {
+          const { jobDir } = getJobPaths(stateDir, activeVerifyJobId);
+          appendEvent(jobDir, type, payload);
+        } catch {}
+      }
+      if (streaming) {
+        emitStreamEvent({ ts: new Date().toISOString(), type, ...payload }, streamRaw, streamTracker);
+      }
+    },
+    runTurnFn: async (turnInput) => {
+      let turnRes;
+      if (!turnInput || turnInput.round === 0) {
+        turnRes = existingJobId
+          ? await runExistingJobTurn(existingJobId)
+          : await executeTurn(spec, prompt, { turnIdempotencyKey: idempotencyKey });
+      } else {
+        const roundSpecRaw = normalizeRunSpec(
+          {
+            provider: spec.provider,
+            mode: spec.mode,
+            model: spec.model,
+            thinking: spec.thinking,
+            localBridge: spec.localBridge,
+            onApproval: spec.onApproval,
+            allowDegraded: spec.allowDegraded,
+            driver: spec.driver,
+            cdpUrl: spec.cdpUrl,
+            safety: spec.safety,
+            acceptRisk: spec.acceptRisk,
+            headless: spec.headless,
+            session: turnInput.session || spec.session || null,
+            continueLast: turnInput.session ? false : Boolean(spec.continueLast),
+            topic: spec.topic,
+            route: "new",
+            downloadArtifacts: spec.downloadArtifacts,
+            tools: spec.tools,
+            workspace: spec.workspace,
+            skillDirs: spec.skillDirs,
+            allowSkills: spec.allowSkills,
+            maxToolHops: spec.maxToolHops,
+            toolConfig: spec.toolConfig,
+            geminiPlus: spec.geminiPlus,
+            geminiTool: spec.geminiTool,
+            geminiApps: spec.geminiApps,
+            files: Array.isArray(turnInput.files) ? turnInput.files : [],
+            timeoutSec: spec.timeoutSec,
+            source: spec.source,
+          },
+          {
+            stateDir,
+            isTTY: Boolean(process.stdout.isTTY && process.stdin.isTTY),
+            enforceAllowedRoots: allowDirs.length > 0,
+            allowedRoots: getDefaultAllowedRoots({ stateDir, extraDirs: allowDirs }),
+            extraDirs: allowDirs,
+          }
+        );
+        const roundSpec = {
+          ...roundSpecRaw,
+          driver: roundSpecRaw.driver || spec.driver,
+          cdpUrl: roundSpecRaw.cdpUrl ?? spec.cdpUrl ?? null,
+          safety: roundSpecRaw.safety ?? spec.safety ?? null,
+          acceptRisk: Boolean(roundSpecRaw.acceptRisk ?? spec.acceptRisk),
+          headless: Boolean(roundSpecRaw.headless ?? spec.headless),
+          session: roundSpecRaw.session ?? turnInput.session ?? null,
+          continueLast: Boolean(roundSpecRaw.continueLast),
+          topic: roundSpecRaw.topic ?? spec.topic ?? null,
+          route: "new",
+          downloadArtifacts: roundSpecRaw.downloadArtifacts !== undefined ? Boolean(roundSpecRaw.downloadArtifacts) : spec.downloadArtifacts,
+          tools: roundSpecRaw.tools ?? spec.tools ?? "none",
+          workspace: roundSpecRaw.workspace ?? spec.workspace ?? null,
+          skillDirs: Array.isArray(roundSpecRaw.skillDirs) ? roundSpecRaw.skillDirs : spec.skillDirs,
+          allowSkills: Array.isArray(roundSpecRaw.allowSkills) ? roundSpecRaw.allowSkills : spec.allowSkills,
+          maxToolHops: Number.isInteger(roundSpecRaw.maxToolHops) ? roundSpecRaw.maxToolHops : spec.maxToolHops,
+          toolConfig: roundSpecRaw.toolConfig ?? spec.toolConfig ?? null,
+          geminiPlus: Boolean(roundSpecRaw.geminiPlus ?? spec.geminiPlus),
+          geminiTool: roundSpecRaw.geminiTool ?? spec.geminiTool ?? null,
+          geminiApps: Array.isArray(roundSpecRaw.geminiApps) ? roundSpecRaw.geminiApps : spec.geminiApps,
+        };
+        turnRes = await executeTurn(roundSpec, turnInput.prompt, { turnIdempotencyKey: null });
+      }
+      if (!activeVerifyJobId && turnRes?._job_id) activeVerifyJobId = turnRes._job_id;
+      if (turnRes?._job_id) latestVerifyJobId = turnRes._job_id;
+      return turnRes;
+    },
   });
 
-  const finalState = await runResearchJob(stateDir, jobId, {
-    wechatAlert: Boolean(flags["wechat-alert"]),
-    onEvent: streaming ? (ev) => emitStreamEvent(ev, streamRaw, streamTracker) : undefined,
-  });
+  const finalTurn = loopRes.final_result || loopRes.initial_result;
+  const verifyLoopSummary = {
+    status: loopRes.status,
+    source: verifyConfig.source,
+    preset: verifyConfig.presetName || null,
+    cmd_summary: verifyConfig.cmdSummary,
+    max_rounds: verifyConfig.maxRounds,
+    rounds_completed: Array.isArray(loopRes.rounds) ? loopRes.rounds.length : 0,
+    session_url: loopRes.session_url || null,
+    initial_job_id: loopRes.initial_result?._job_id || null,
+    rounds: Array.isArray(loopRes.rounds) ? loopRes.rounds : [],
+  };
 
-  emitFinalRunResult(jobId, finalState);
+  const persistIds = Array.from(new Set([existingJobId, loopRes.initial_result?._job_id, finalTurn?._job_id, latestVerifyJobId].filter(Boolean)));
+  for (const pid of persistIds) {
+    try {
+      patchJobState(stateDir, pid, { verify_loop: verifyLoopSummary });
+    } catch {}
+  }
+  if (finalTurn?._job_id && finalTurn._job_id !== activeVerifyJobId && recordedVerifyEvents.length > 0) {
+    try {
+      const { jobDir } = getJobPaths(stateDir, finalTurn._job_id);
+      for (const ev of recordedVerifyEvents) appendEvent(jobDir, ev.type, ev.payload);
+    } catch {}
+  }
+
+  if (finalTurn?._blocked) {
+    const blockedWithVerify = { ...finalTurn._payload, verify_loop: verifyLoopSummary };
+    if (streamNdjson) {
+      process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), type: "FINAL_RESULT", ...blockedWithVerify })}\n`);
+    } else if (streamRaw) {
+      process.stderr.write(`[error] ${finalTurn.error?.code}: ${finalTurn.error?.message}\n`);
+    } else {
+      printJson(blockedWithVerify);
+    }
+    process.exitCode = EXIT_CODES.RUNTIME_ERROR;
+    return;
+  }
+
+  const finalJobIdToEmit = finalTurn._job_id;
+  const finalStateToEmit = readJobState(stateDir, finalJobIdToEmit) || { ...finalTurn._final_state, verify_loop: verifyLoopSummary };
+  emitFinalRunResult(finalJobIdToEmit, finalStateToEmit, { verify_loop: verifyLoopSummary });
 }
 
 async function cmdWatch(stateDir, positionals, flags) {
@@ -1535,6 +2139,11 @@ function cmdResult(stateDir, positionals) {
         ? state.downloaded_files
         : [],
     files: Array.isArray(resDoc?.files) ? resDoc.files : Array.isArray(state.files) ? state.files : [],
+    dirs: Array.isArray(resDoc?.dirs) ? resDoc.dirs : Array.isArray(state.dirs) ? state.dirs : [],
+    mounted_dirs: Array.isArray(resDoc?.mounted_dirs) ? resDoc.mounted_dirs : Array.isArray(state.mounted_dirs) ? state.mounted_dirs : [],
+    auto_attach_paths: resDoc?.auto_attach_paths ?? state.auto_attach_paths ?? "auto",
+    max_auto_attach_retries: Number.isInteger(resDoc?.max_auto_attach_retries) ? resDoc.max_auto_attach_retries : (Number.isInteger(state.max_auto_attach_retries) ? state.max_auto_attach_retries : 1),
+    auto_attach: resDoc?.auto_attach ?? state.auto_attach ?? null,
     local_bridge: resDoc?.local_bridge ?? state.local_bridge ?? null,
     local_bridge_status: resDoc?.local_bridge_status ?? state.local_bridge_status ?? null,
     local_bridge_device: resDoc?.local_bridge_device ?? state.local_bridge_device ?? null,
@@ -1619,6 +2228,8 @@ function cmdList(stateDir, flags) {
     redactions_count: Number(j.redactions_count || 0),
     pending_approval: j.pending_approval ? { call_id: j.pending_approval.call_id, tool: j.pending_approval.tool, risk: j.pending_approval.risk } : null,
     files: Array.isArray(j.files) ? j.files : [],
+    dirs: Array.isArray(j.dirs) ? j.dirs : [],
+    auto_attach: j.auto_attach || null,
     local_bridge: j.local_bridge || null,
     local_bridge_status: j.local_bridge_status || null,
     on_approval: j.on_approval || null,
@@ -1656,6 +2267,27 @@ function cmdStats(stateDir) {
     summary_line: `today=${summary.today.runs} runs (${todaySaved}) | all_time=${summary.all_time.runs} runs (${allTimeSaved})`,
     ...summary,
   });
+}
+
+async function cmdPricingSync(stateDir, flags) {
+  ensureStateDirs(stateDir);
+  const url = typeof flags.url === "string" && flags.url.trim() ? flags.url.trim() : undefined;
+  const timeoutMsRaw = Number(flags["timeout-ms"]);
+  const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw >= 1000 ? timeoutMsRaw : undefined;
+  try {
+    const res = await syncLiteLlmPricingCache(stateDir, { url, timeoutMs });
+    printJson({
+      ok: true,
+      state_dir: stateDir,
+      ...res,
+    });
+  } catch (err) {
+    const fallbackMeta = getPricingMeta(stateDir);
+    fail("PRICING_SYNC_FAILED", err?.message || String(err), {
+      state_dir: stateDir,
+      fallback_pricing_meta: fallbackMeta,
+    });
+  }
 }
 
 async function loadSafetyModule() {
@@ -2101,7 +2733,7 @@ function cmdResume(stateDir, flags) {
 
 function resolveCompareProviders(flags) {
   if (flags.all) {
-    return ["gemini", "chatgpt", "deepseek"];
+    return ["gemini", "chatgpt", "deepseek", "claude"];
   }
   if (typeof flags.providers === "string" && flags.providers.trim()) {
     const rawList = flags.providers
@@ -2127,22 +2759,31 @@ async function cmdCompare(stateDir, flags) {
   const meta = parseMetaJson(flags["meta-json"]);
   const allowDirs = Array.isArray(flags["allow-dir"]) ? flags["allow-dir"].filter(Boolean) : [];
   const rawFiles = Array.isArray(flags.file) ? flags.file : [];
+  const rawDirs = [
+    ...(Array.isArray(flags.dir) ? flags.dir : []),
+    ...(Array.isArray(flags.folder) ? flags.folder : []),
+  ].filter(Boolean);
   const timeoutSec = flags["timeout-sec"] ? Number(flags["timeout-sec"]) : undefined;
   const source = flags.source === "workbench" ? "workbench" : "cli";
   const extra = validateDriverSafetyAndSessionFlags(flags);
 
   const specs = targetProviders.map((provider) => {
     const isGem = provider === "gemini";
+    const isGpt = provider === "chatgpt";
     const isDs = provider === "deepseek";
+    const isClaude = provider === "claude";
+    const wantsLocalBridge = flags["local-bridge"] === true ? "auto" : flags["local-bridge"];
+    const gemTaskMode = isGem && (Boolean(flags.task) || (Boolean(extra.workspace) && wantsLocalBridge && wantsLocalBridge !== "off"));
     const base = normalizeRunSpec(
       {
         provider,
-        model: isGem ? (typeof flags.model === "string" && flags.model.trim() ? flags.model.trim() : "hydrogen") : undefined,
-        thinking: isGem || isDs ? (flags.thinking === true ? "" : flags.thinking) : undefined,
-        search: Boolean(flags.search),
-        deepResearch: isDs ? false : Boolean(flags["deep-research"]),
-        task: isGem ? Boolean(flags.task) : false,
-        localBridge: isGem ? flags["local-bridge"] : undefined,
+        model: isGem ? (typeof flags.model === "string" && flags.model.trim() ? flags.model.trim() : "hydrogen") : (isClaude && typeof flags.model === "string" && flags.model.trim() ? flags.model.trim() : undefined),
+        thinking: isGem || isDs || isClaude ? (flags.thinking === true ? "" : flags.thinking) : undefined,
+        search: Boolean(flags.search) && !gemTaskMode,
+        deepResearch: isDs ? false : Boolean(flags["deep-research"]) && !gemTaskMode,
+        task: gemTaskMode,
+        localBridge: isGem || isGpt ? wantsLocalBridge : undefined,
+        workspace: extra.workspace,
         onApproval: flags["on-approval"],
         allowDegraded: Boolean(flags["allow-degraded"]),
         driver: extra.driver,
@@ -2156,10 +2797,15 @@ async function cmdCompare(stateDir, flags) {
         route: extra.route,
         downloadArtifacts: extra.downloadArtifacts,
         files: rawFiles,
+        dirs: rawDirs,
+        allowDirs,
+        autoAttachPaths: flags["auto-attach-paths"],
+        maxAutoAttachRetries: flags["max-auto-attach-retries"],
+        prompt,
         timeoutSec,
         source,
       },
-      { stateDir, isTTY: Boolean(process.stdout.isTTY), extraDirs: allowDirs }
+      { stateDir, isTTY: Boolean(process.stdout.isTTY), extraDirs: allowDirs, prompt }
     );
     return { ...base, ...extra };
   });
@@ -2452,6 +3098,7 @@ async function cmdDoctor(stateDir, flags = {}) {
     gemini: getCircuitBreaker(stateDir, "gemini"),
     chatgpt: getCircuitBreaker(stateDir, "chatgpt"),
     deepseek: getCircuitBreaker(stateDir, "deepseek"),
+    claude: getCircuitBreaker(stateDir, "claude"),
   };
 
   let safety = null;
@@ -2555,6 +3202,9 @@ async function main() {
     case "run":
       await cmdRun(stateDir, flags);
       break;
+    case "loop":
+      await cmdRun(stateDir, flags, { requireVerify: true });
+      break;
     case "compare":
       await cmdCompare(stateDir, flags);
       break;
@@ -2575,6 +3225,9 @@ async function main() {
       break;
     case "stats":
       cmdStats(stateDir);
+      break;
+    case "pricing-sync":
+      await cmdPricingSync(stateDir, flags);
       break;
     case "ui":
     case "serve":

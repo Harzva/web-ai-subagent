@@ -84,9 +84,9 @@ export const GEMINI_ADAPTER = {
   },
   selectors: {
     composer: [
-      { id: "gemini.composer.rich_ql", tier: 1, css: 'rich-textarea .ql-editor[role="textbox"]' },
-      { id: "gemini.composer.aria_zh_en", tier: 2, css: '[role="textbox"][aria-label*="Gemini"], [role="textbox"][aria-label*="提示"], [role="textbox"][aria-label*="prompt" i], [role="textbox"][aria-label*="任务"], [role="textbox"][aria-label*="task" i]' },
-      { id: "gemini.composer.contenteditable", tier: 3, css: 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"]' },
+      { id: "gemini.composer.rich_ql", tier: 1, css: 'rich-textarea .ql-editor[role="textbox"], [data-test-id="prompt-input"][role="textbox"], [role="textbox"][data-lexical-editor="true"]' },
+      { id: "gemini.composer.aria_zh_en", tier: 2, css: '[role="textbox"][aria-label*="Gemini"], [role="textbox"][aria-label*="提示"], [role="textbox"][aria-label*="prompt" i], [role="textbox"][aria-label*="任务"], [role="textbox"][aria-label*="task" i], [role="textbox"][aria-label*="follow-up" i], [role="textbox"][aria-label*="追问"]' },
+      { id: "gemini.composer.contenteditable", tier: 3, css: 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [data-test-id="prompt-input"][contenteditable="true"]' },
     ],
     modeSegmentBtn: [
       { id: "gemini.mode.segment_btn", tier: 1, css: "button.gem-segmented-button-action" },
@@ -102,9 +102,9 @@ export const GEMINI_ADAPTER = {
     ],
     taskPlaceholderRegex: "描述任务|describe a task|输入\\s*@|关联应用|skill\\s*等更多功能|use\\s*@|skills?\\s+and\\s+more",
     sendBtn: [
-      { id: "gemini.send.container_btn", tier: 1, css: '[data-test-id="send-button-container"] button, .send-button-container button, button[aria-label="发送"], button[aria-label="Send"]' },
+      { id: "gemini.send.container_btn", tier: 1, css: '[data-test-id="send-button-container"] button, .send-button-container button, button[aria-label="发送"], button[aria-label="Send"], button[aria-label="Send message"], button[aria-label="Submit"]' },
       { id: "gemini.send.aria_zh_en", tier: 2, css: 'button[aria-label*="发送"]:not([aria-label*="反馈"]), button[aria-label*="Send" i]:not([aria-label*="feedback" i]), button[aria-label*="提交"]' },
-      { id: "gemini.send.mat_icon", tier: 3, css: 'button.send-button, button[data-test-id="send-button"]' },
+      { id: "gemini.send.mat_icon", tier: 3, css: 'button.send-button, button[data-test-id="send-button"], button[data-testid="send-button"]' },
     ],
     modelPickerBtn: [
       { id: "gemini.model.bard_mode_btn", tier: 1, css: 'button[data-test-id="bard-mode-menu-button"]' },
@@ -131,8 +131,8 @@ export const GEMINI_ADAPTER = {
       { id: "gemini.upload.menu_item_loose", tier: 2, css: 'gem-menu-item[role="menuitem"], [role="menuitem"], button', textRegex: "上传文件|upload\\s*files?|添加文件|add\\s*files?" },
     ],
     uploadChip: [
-      { id: "gemini.upload.preview_chip", tier: 1, css: 'uploader-file-preview, file-preview-chip, .file-preview-container, [data-test-id*="file-preview"], [data-test-id*="attachment"], .input-area-container mat-chip, input-area-v2 img[src^="blob:"], input-area-v2 .file-name' },
-      { id: "gemini.upload.preview_fallback", tier: 2, css: 'input-area-v2 [aria-label*="移除"], input-area-v2 [aria-label*="Remove" i], input-area-v2 [data-test-id*="upload"], .file-preview' },
+      { id: "gemini.upload.preview_chip", tier: 1, css: 'uploader-file-preview, file-preview-chip, .file-preview-container, [data-test-id*="file-preview"], [data-test-id*="attachment"], .input-area-container mat-chip, input-area-v2 img[src^="blob:"], input-area-v2 .file-name, li:has(button[aria-label^="Remove "]):not(:has([data-testid="device-chip-close"])), li:has(button[aria-label^="移除"]):not(:has([data-testid="device-chip-close"])), [data-base-ui-tooltip-trigger] img[src^="blob:"]' },
+      { id: "gemini.upload.preview_fallback", tier: 2, css: 'input-area-v2 [aria-label*="移除"], input-area-v2 [aria-label*="Remove" i], input-area-v2 [data-test-id*="upload"], .file-preview, button[aria-label^="Remove "]:not([data-testid="device-chip-close"])' },
     ],
     uploadSpinner: [
       { id: "gemini.upload.progress_spinner", tier: 1, css: 'uploader-file-preview mat-progress-spinner, input-area-v2 mat-progress-spinner, input-area-v2 [aria-busy="true"], input-area-v2 [role="progressbar"], .upload-progress' },
@@ -147,7 +147,7 @@ export const GEMINI_ADAPTER = {
       { id: "gemini.companion.download_aria", tier: 2, css: 'button[aria-label*="下载应用"], button[aria-label*="Download" i], a[href*="download"]', textRegex: "下载应用|download\\s+(the\\s+)?app|companion" },
     ],
     companionConnectedChip: [
-      { id: "gemini.companion.connected_chip", tier: 1, css: 'input-area-v2 button, input-area-v2 mat-chip, header button, [data-test-id*="companion"], [data-test-id*="device"]' },
+      { id: "gemini.companion.connected_chip", tier: 1, css: 'input-area-v2 button, input-area-v2 mat-chip, header button, [data-test-id*="companion"], [data-test-id*="device"], [data-testid="device-chip-close"], [data-testid*="device"]' },
       { id: "gemini.companion.connected_status", tier: 2, css: '[aria-label*="已连接"], [aria-label*="Connected" i], [aria-label*="Mac"], [data-test-id*="local-bridge"]' },
     ],
     taskStepProgress: [
@@ -160,10 +160,10 @@ export const GEMINI_ADAPTER = {
     ],
     stopBtn: [
       { id: "gemini.stop.aria_zh_en", tier: 1, css: 'button[aria-label*="停止"], button[aria-label*="Stop" i], button[aria-label*="取消生成"]' },
-      { id: "gemini.stop.class", tier: 2, css: 'button.stop-button, [data-test-id="stop-button"]' },
+      { id: "gemini.stop.class", tier: 2, css: 'button.stop-button, [data-test-id="stop-button"], button[data-testid="stop-button"]' },
     ],
     turnContainer: [
-      { id: "gemini.turn.model_response", tier: 1, css: "model-response" },
+      { id: "gemini.turn.model_response", tier: 1, css: 'model-response, section[data-test-id="model-response"], [data-test-id="model-response"]' },
       { id: "gemini.turn.response_container", tier: 2, css: ".response-container, [data-response-id], message-content" },
     ],
     turnContent: [
@@ -175,15 +175,15 @@ export const GEMINI_ADAPTER = {
       { id: "gemini.dr.markdown_panel", tier: 2, css: "response-container .markdown, model-response .markdown" },
     ],
     actionBar: [
-      { id: "gemini.actions.message_actions", tier: 1, css: "message-actions, .response-footer, .buttons-container-v2, .action-buttons" },
+      { id: "gemini.actions.message_actions", tier: 1, css: 'message-actions, [data-testid="chat-response-action-bar"], .response-footer, .buttons-container-v2, .action-buttons' },
       { id: "gemini.actions.copy_parent", tier: 2, css: 'button[aria-label*="复制"], button[aria-label*="Copy" i]' },
     ],
     copyBtn: [
-      { id: "gemini.copy.copy_button_el", tier: 1, css: 'copy-button button[aria-label="复制"], copy-button button[aria-label="Copy"], copy-button button' },
+      { id: "gemini.copy.copy_button_el", tier: 1, css: 'copy-button button[aria-label="复制"], copy-button button[aria-label="Copy"], copy-button button, button[data-testid="response-copy-button"]' },
       { id: "gemini.copy.aria_zh_en", tier: 2, css: 'message-actions button[aria-label="复制"], message-actions button[aria-label="Copy"], button[data-test-id="copy-button"], button[aria-label*="复制回答"], button[aria-label*="Copy response" i]' },
     ],
     toolsMenuBtn: [
-      { id: "gemini.tools.aria_zh_en", tier: 1, css: 'button[aria-label="上传和工具"], button[aria-label*="Tools" i], button[aria-label*="工具"], button[aria-label*="Add files" i]' },
+      { id: "gemini.tools.aria_zh_en", tier: 1, css: 'button[aria-label="上传和工具"], button[aria-label*="Tools" i], button[aria-label*="工具"], button[aria-label*="Add files" i], button[aria-label*="Open input menu" i]' },
       { id: "gemini.tools.mat_menu", tier: 2, css: 'toolbox-drawer button, .toolbox-drawer-button, button[aria-haspopup="menu"]' },
     ],
     geminiToolMenuItem: [
